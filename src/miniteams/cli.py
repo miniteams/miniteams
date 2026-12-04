@@ -155,7 +155,11 @@ def cmd_send(settings: Settings, args: argparse.Namespace) -> int:
 
 
 def _rendered(
-    text: str, thread_id: str, members: Callable[[], list[dict[str, Any]] | None], me: Callable[[], str]
+    text: str,
+    thread_id: str,
+    members: Callable[[], list[dict[str, Any]] | None],
+    me: Callable[[], str],
+    event: str = "send_refused",
 ) -> tuple[str, dict[str, Any] | None] | None:
     """`text` rendered and its mentions resolved as MCP sends it (spec 029); None, logged, when refused."""
     from .compose import render_outgoing
@@ -163,8 +167,29 @@ def _rendered(
     try:
         return render_outgoing(text, thread_id, members, me)
     except ValueError as exc:
-        log.error("send_refused", reason=str(exc))
+        log.error(event, reason=str(exc))
         return None
+
+
+def _rendered_on_roster(
+    settings: Settings,
+    aad: dict[str, Any],
+    skype_token: str,
+    text: str,
+    thread_id: str,
+    event: str = "send_refused",
+) -> tuple[str, dict[str, Any] | None] | None:
+    """`_rendered` once signed in: the chat's roster and my MRI at hand."""
+    from .auth import self_mri
+
+    token = str(aad.get("access_token") or "")
+    return _rendered(
+        text,
+        thread_id,
+        lambda: _roster(settings, skype_token, token, thread_id),
+        lambda: self_mri(token),
+        event,
+    )
 
 
 def _roster(settings: Settings, skype_token: str, bearer: str, thread_id: str) -> list[dict[str, Any]] | None:
@@ -194,12 +219,7 @@ def _send(
     display_name = token_source(settings).display_name()
     token = str(aad.get("access_token") or "")
     if not args.html and rendered is None:
-        rendered = _rendered(
-            text,
-            args.thread,
-            lambda: _roster(settings, skype_token, token, args.thread),
-            lambda: self_mri(token),
-        )
+        rendered = _rendered_on_roster(settings, aad, skype_token, text, args.thread)
         if rendered is None:
             return 2
     props: dict[str, Any] | None = None
@@ -270,10 +290,9 @@ def _message_target(args: argparse.Namespace) -> tuple[str, str]:
 
 
 def cmd_update(settings: Settings, args: argparse.Namespace) -> int:
-    """Edit a previously-sent message, identified by id or a Teams deep link."""
-    from pathlib import Path
-
-    from .send import edit_message
+    """Edit a previously-sent message, identified by id or a Teams deep link, rendered as `send` renders."""
+    from .compose import holds_mention
+    from .send import edit_message, too_long
 
     thread_id, message_id = _message_target(args)
     if args.file:
@@ -284,8 +303,23 @@ def cmd_update(settings: Settings, args: argparse.Namespace) -> int:
         log.error("update_no_input", hint="provide TEXT or --file")
         return 2
 
-    _, skype_token = _ensure_skype_token(settings)
-    edit_message(settings, skype_token, thread_id, message_id, text, is_html=args.html)
+    rendered: tuple[str, dict[str, Any] | None] | None = None
+    if args.html:
+        if too_long(text, is_html=True):
+            log.error("update_too_long", hint="Teams caps a message at 28 KiB of HTML")
+            return 2
+    elif (
+        not holds_mention(text)
+        and (rendered := _rendered(text, thread_id, lambda: None, lambda: "", "update_refused")) is None
+    ):
+        return 2  # refused before any login, as send does
+    aad, skype_token = _ensure_skype_token(settings)
+    if not args.html and rendered is None:
+        rendered = _rendered_on_roster(settings, aad, skype_token, text, thread_id, "update_refused")
+        if rendered is None:
+            return 2
+    content, props = rendered or (text, None)
+    edit_message(settings, skype_token, thread_id, message_id, content, is_html=True, properties=props)
     print(f"edited → {thread_id}/{message_id}", file=sys.stderr)
     return 0
 
@@ -768,9 +802,15 @@ def main(argv: list[str] | None = None) -> int:
 
     p_update = sub.add_parser("update", help="edit a sent message (by id or Teams deep link)")
     p_update.add_argument("target", help="message id, or a /l/message/<thread>/<id> Teams link")
-    p_update.add_argument("text", nargs="?", help="new message text (omit when using --file)")
+    p_update.add_argument(
+        "text", nargs="?", help="new message text, rendered as `send` renders it (omit when using --file)"
+    )
     p_update.add_argument("--file", help="read new body from this file instead of TEXT")
-    p_update.add_argument("--html", action="store_true", help="send content as raw RichText/Html")
+    p_update.add_argument(
+        "--html",
+        action="store_true",
+        help="send TEXT/--file as raw RichText/Html, verbatim: no markdown, no @mention resolution",
+    )
     p_update.add_argument(
         "--thread",
         default=NOTES_THREAD,
