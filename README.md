@@ -43,7 +43,8 @@ uv run miniteams send --file test.html --html     # raw RichText/Html, verbatim 
 uv run miniteams send "look" --thread 19:xxx@thread.v2 --image a.png --image b.jpg  # inline images after the text
 uv run miniteams send "here" --thread 19:xxx@thread.v2 --attach f.pdf  # any file, as Teams does: to your OneDrive
                                   # chat files folder, shared with the chat (up to 10, 100 MiB each; --image too)
-uv run miniteams update <msg-id-or-deep-link> "fixed text"   # edit a sent message
+uv run miniteams update <msg-id-or-deep-link> "fixed **text**"   # edit a sent message, rendered as
+                                  # send renders it (--file, --html, @mentions alike)
 uv run miniteams react <msg-id-or-deep-link> like    # react (heart, laugh, 1f525_fire…)
 uv run miniteams react <msg-id-or-deep-link> like --remove   # take it back
 uv run miniteams typing --thread 19:xxx@thread.v2 --for 30   # show "is typing…" there for ~30 s
@@ -106,7 +107,7 @@ returning the stored cards past that. `react` adds your reaction to a message, o
 `remove: true`, as `miniteams react` does. `send_message` and `update_message`
 write to Teams as you; with `send_at` (ISO 8601 with an offset, 5 seconds to 125 days ahead)
 `send_message` schedules instead, and `list_scheduled`, `update_scheduled` and `cancel_scheduled`
-manage what Teams is holding (`docs/scheduled-send-wire.md`). Their text, like `miniteams send`'s
+manage what Teams is holding (`docs/scheduled-send-wire.md`). Their text, like `miniteams send`'s and `miniteams update`'s
 without `--html`, is rendered as the chat page's composer does (spec 029): markdown, built-in
 `:shortcode:` emojis, bare URLs as links. `@Ann Lee`, `@ann` or `@lee` (a member's full, first or last
 name, or up to its first four words, `@Mary Jane` for Mary Jane Watts, where no full, first or last

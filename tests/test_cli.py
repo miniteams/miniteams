@@ -67,7 +67,7 @@ def test_cmd_update_deeplink_overrides_thread(settings: Settings, monkeypatch) -
     seen: dict[str, Any] = {}
     monkeypatch.setattr(
         "miniteams.send.edit_message",
-        lambda s, tok, thread, mid, text, *, is_html: seen.update(thread=thread, mid=mid, text=text),
+        lambda s, tok, thread, mid, text, **kw: seen.update(thread=thread, mid=mid, text=text),
     )
     url = "https://teams.cloud.microsoft/l/message/48:notes/123?context=x"
     rc = cli.cmd_update(settings, _ns(target=url, text="new", file=None, thread="OTHER", html=False))
@@ -793,6 +793,88 @@ def test_the_roster_lookup_gets_the_bearer_every_directory_gets(
     wire["aad"] = aad
     assert cli.cmd_send(settings, _send_ns("@Ann Lee hi")) == 0
     assert wire["bearers"] == [bearer] and wire["roster"] == [GROUP]
+
+
+# --- update: rendered as send renders ---
+
+
+@pytest.fixture
+def edits(wire: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
+    seen: list[tuple[Any, ...]] = []
+
+    def edit(s: Any, tok: str, thread: str, mid: str, text: str, **kw: Any) -> dict[str, Any]:
+        seen.append((thread, mid, text, kw.get("is_html"), kw.get("properties")))
+        return {"status": 200}
+
+    monkeypatch.setattr("miniteams.send.edit_message", edit)
+    return seen
+
+
+def _update_ns(text: str, **kw: Any) -> argparse.Namespace:
+    return _ns(**{"target": "42", "text": text, "file": None, "thread": GROUP, "html": False, **kw})
+
+
+@pytest.mark.parametrize(
+    ("text", "body"),
+    [
+        ("`x` **b**", "<code>x</code> <b>b</b>"),
+        ("1. a\n2. b", "<ol><li>a</li><li>b</li></ol>"),
+        ("```\nx\n```", "<pre><code>x</code></pre>"),
+    ],
+)
+def test_update_renders_markdown_as_send(
+    settings: Settings, wire: dict[str, Any], edits: list[tuple[Any, ...]], text: str, body: str
+) -> None:
+    """An edit reads its text as `send` does: markdown rendered, posted as HTML, no roster without `@`."""
+    assert cli.cmd_update(settings, _update_ns(text)) == 0
+    assert cli.cmd_send(settings, _send_ns(text)) == 0
+    assert edits == [(GROUP, "42", body, True, None)]
+    assert wire["posts"] == [(GROUP, body, True, None)] and wire["roster"] == []
+
+
+def test_update_resolves_mentions_and_passes_properties(
+    settings: Settings, wire: dict[str, Any], edits: list[tuple[Any, ...]]
+) -> None:
+    assert cli.cmd_update(settings, _update_ns("@Ann Lee **ok**")) == 0
+    ((thread, mid, body, is_html, props),) = edits
+    assert (thread, mid, body, is_html) == (GROUP, "42", f"{_span(0, 'Ann Lee')} <b>ok</b>", True)
+    assert _entries(props) == [(0, ANN, "Ann Lee")] and wire["roster"] == [GROUP]
+
+
+def test_update_mentions_resolve_on_the_deep_link_thread(
+    settings: Settings, wire: dict[str, Any], edits: list[tuple[Any, ...]]
+) -> None:
+    url = f"https://teams.cloud.microsoft/l/message/{GROUP}/42?context=x"
+    assert cli.cmd_update(settings, _update_ns("@bob hi", target=url, thread="48:notes")) == 0
+    assert wire["roster"] == [GROUP] and _entries(edits[0][4]) == [(0, BOB, "Bob")]
+
+
+@pytest.mark.parametrize("text", ["@Ann Lee <b>x</b>", "**@bob** `y`"])
+def test_update_html_is_verbatim_with_no_roster_call(
+    settings: Settings, wire: dict[str, Any], edits: list[tuple[Any, ...]], text: str
+) -> None:
+    assert cli.cmd_update(settings, _update_ns(text, html=True)) == 0
+    assert edits == [(GROUP, "42", text, True, None)] and wire["roster"] == []
+
+
+def test_a_refused_update_exits_2_and_edits_nothing(
+    settings: Settings, wire: dict[str, Any], edits: list[tuple[Any, ...]]
+) -> None:
+    with structlog.testing.capture_logs() as logs:
+        assert cli.cmd_update(settings, _update_ns("@Nobody hi")) == 2
+    assert [e["event"] for e in logs] == ["update_refused"] and edits == []
+
+
+@pytest.mark.parametrize(
+    ("text", "html"), [("<" * 7_200, False), ("x" * 30_000, True)], ids=["markdown", "html"]
+)
+def test_a_too_long_update_is_refused_before_auth(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, text: str, html: bool
+) -> None:
+    monkeypatch.setattr(cli, "_ensure_skype_token", lambda s: pytest.fail("auth before validation"))
+    with structlog.testing.capture_logs() as logs:
+        assert cli.cmd_update(settings, _update_ns(text, html=html)) == 2
+    assert [e["event"] for e in logs] == ["update_too_long" if html else "update_refused"]
 
 
 # --- send: name forms and free labels (spec 033) ---
