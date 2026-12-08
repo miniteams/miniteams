@@ -1822,3 +1822,384 @@ def test_the_pages_list_keys_read_markers_and_escapes_as_compose_does() -> None:
     assert item and item.group(1) == r"^([ \t]*)(?:([-*]) |([0-9]{1,9})\. )"
     assert marker and marker.group(1) == r"^(?:[-*] |" + ordered + ")"
     assert "< 999999999 ?" in ui  # the largest number whose next one is still an item: 9 digits
+
+
+# --- tables (spec 046) ----------------------------------------------------------------------------
+
+AC1_HTML = (
+    "<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>"
+)
+
+
+def test_a_gfm_table_posts_as_a_teams_table() -> None:
+    """046-AC1: header, delimiter and body rows → the exact table shape Teams writes."""
+    assert _md("| a | b |\n| --- | --- |\n| 1 | 2 |", True) == AC1_HTML
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a | b\n--- | ---\n1 | 2",
+        " | a | b |\n  | --- | --- |\n   | 1 | 2 |",
+        "   a | b\n   ---|---\n   1 | 2",
+        "| a | b\n|---|---\n| 1 | 2",
+        "a | b |\n:--|--|\n1 | 2 |",
+    ],
+)
+def test_edge_pipes_and_up_to_three_leading_spaces_are_optional(text: str) -> None:
+    """046-AC2: without leading/trailing pipes, or indented 1 to 3 spaces, the same table."""
+    assert _md(text, True) == AC1_HTML
+
+
+def test_four_leading_spaces_make_no_table() -> None:
+    """046-AC2: GFM's indent limit: a header or delimiter row indented 4 spaces (or a tab) is text."""
+    assert "<table>" not in _md("    a | b\n    --- | ---", True)
+    assert "<table>" not in _md("a | b\n\t--- | ---", True)
+
+
+def test_alignment_styles_every_cell_of_its_column() -> None:
+    """046-AC3: `:-` no style, `:-:` centre, `-:` right, header and short rows' empty cells included."""
+    center, right = ' style="text-align:center"', ' style="text-align:right"'
+    assert _md("| a | b | c |\n| :- | :-: | -: |\n| 1 | 2 | 3 |\n| 4 |", True) == (
+        f"<table><thead><tr><th>a</th><th{center}>b</th><th{right}>c</th></tr></thead><tbody>"
+        f"<tr><td>1</td><td{center}>2</td><td{right}>3</td></tr>"
+        f"<tr><td>4</td><td{center}></td><td{right}></td></tr></tbody></table>"
+    )
+
+
+def test_cells_hold_inline_markdown_as_a_text_line() -> None:
+    """046-AC4: bold, code, link, bare URL, shortcode and a mention render as on a text line; the mention
+    resolves and has its `properties.mentions` entry."""
+    pieces = ["**b**", "`c`", "[l](https://x)", "https://x.y/z", ":fire:", "@Ann Lee"]
+    text = "| " + " | ".join(f"h{n}" for n in range(len(pieces))) + " |\n|" + "---|" * len(pieces)
+    text += "\n| " + " | ".join(pieces) + " |"
+    html_, props = _resolved(text)
+    cells = [_resolved(piece)[0] for piece in pieces]
+    assert html_.endswith("<tbody><tr>" + "".join(f"<td>{c}</td>" for c in cells) + "</tr></tbody></table>")
+    assert cells[-1] == _span(0, "Ann Lee") and _mentions(props)[0]["mri"] == "8:orgid:ann"
+
+
+@pytest.mark.parametrize("text", ["@Annhttps://x/a\\|b", "| a |\n|-|\n| @Annhttps://x/a\\|b |"])
+def test_a_name_glued_to_a_url_with_an_escaped_pipe_is_no_mention(text: str) -> None:
+    """046-AC4: a cell's URL holding `\\|` is read in one run with the text before it, as on a text line:
+    `@Annhttps` is an unknown name, refused alike."""
+    with pytest.raises(ValueError, match="^unknown mention @Annhttps "):
+        _resolved(text)
+
+
+def test_mentions_around_a_cell_url_with_an_escaped_pipe_keep_their_offsets() -> None:
+    """046-AC4: `\\|` dropped from a cell's URL moves no `@` read after it; an `@` inside it is the URL's."""
+    text = "| a |\n|-|\n| x @Ann Lee https://x/a\\|b@Ann Lee @Ann Lee |"
+    assert compose.mention_ats(text) == [text.index("@"), text.rindex("@")]
+    html_, props = _resolved(text)
+    assert html_.count("<span ") == 2 and '<a href="https://x/a|b@Ann">' in html_
+    assert [e["mri"] for e in _mentions(props)] == ["8:orgid:ann"] * 2
+
+
+def test_a_mention_in_a_cell_is_anchored_on_its_own_offset() -> None:
+    """046-AC4 (spec 033): the `@` in a cell is read at its offset in the text, so a page's pick there
+    stands: Ann Moore picked as `@Ann` is hers, not an ambiguous Ann."""
+    text = "| who | x |\n|---|---|\n| **b** \\| `q \\| r` | @Ann |"
+    at = text.index("@")
+    assert compose.mention_ats(text) == [at]
+    picks = [_pick_at(at, "8:orgid:moore", "Ann Moore")]
+    found = compose.resolve_mentions(text, [*ROSTER, MOORE], GROUP, ME, picks=picks)
+    assert [p["mri"] for p in found] == ["8:orgid:moore"]
+    html_, props = compose_html(text, found, {}, full=True)
+    assert f"<td>{_span(0, 'Ann')}</td>" in html_ and _mentions(props)[0]["mri"] == "8:orgid:moore"
+
+
+def test_a_braced_mention_in_a_cell_is_read_whole() -> None:
+    """046-AC4 (spec 033): `@{Who|label}` is one mention up to its `}`, its `|` no cell boundary: it
+    resolves, has its `properties.mentions` entry, and the row keeps its cell count."""
+    html_, props = _resolved("| who | x |\n|---|---|\n| @{Ann Lee|Ann} | y |")
+    assert html_.endswith(f"<tbody><tr><td>{_span(0, 'Ann')}</td><td>y</td></tr></tbody></table>")
+    assert _mentions(props)[0]["mri"] == "8:orgid:ann" and _mentions(props)[0]["displayName"] == "Ann"
+    html_, _ = _resolved("| @{Ann Lee|Ann} | @{Ann Lee|A}|\n|---|---|")
+    assert (
+        html_ == f"<table><thead><tr><th>{_span(0, 'Ann')}</th><th>{_span(1, 'A')}</th></tr></thead></table>"
+    )
+
+
+@pytest.mark.parametrize(
+    "cell", ["_@{Ann Lee|x}_", "*@{Ann Lee|x}*", "**@{Ann Lee|x}**", "a _@{Ann Lee|x y}_ b"]
+)
+def test_a_braced_mention_in_a_span_in_a_cell_is_read_as_alone(cell: str) -> None:
+    """046-AC4: a `@{Who|label}` a span opens on is read whole in a cell too: the `@`s read in the table
+    are the cell's own, moved by where it sits, and the row keeps one cell."""
+    text = f"| h |\n|---|\n| {cell} |"
+    at = text.index(cell)
+    assert compose.mention_ats(text) == [at + n for n in compose.mention_ats(cell)] != []
+    html_, props = _resolved(text)
+    assert html_.endswith(f"<tbody><tr><td>{_resolved(cell)[0]}</td></tr></tbody></table>")
+    assert _mentions(props)[0]["mri"] == "8:orgid:ann"
+
+
+@pytest.mark.parametrize(
+    ("row", "cells"),
+    [
+        ("| @{Ann Lee | x |", "<td>@{Ann Lee</td><td>x</td>"),  # unclosed: split as GFM
+        ("| \\@{a|b} |", "<td>@{a</td><td>b}</td>"),  # escaped: text
+        ("| a@{a|b} |", "<td>a@{a</td><td>b}</td>"),  # not at a word start: text, as _inline reads it
+        ("| `@{a|b}` |", "<td>`@{a</td><td>b}`</td>"),  # in code, as `a|b` in code splits
+        ("| https://x/@{a|b} |", '<td><a href="https://x/@{a">https://x/@{a</a></td><td>b}</td>'),  # in a URL
+        ("| _@{Ann|x} b |", "<td>_@{Ann</td><td>x} b</td>"),  # after a `_` that opens no span
+    ],
+)
+def test_a_pipe_in_what_is_no_braced_mention_splits(row: str, cells: str) -> None:
+    """046-AC4: an unclosed `@{`, an escaped `\\@{`, one inside a word, code or a URL, or after a `_` that
+    opens nothing is no mention as the line reads it: GFM's split."""
+    assert _md(f"| h | i |\n|---|---|\n{row}", True).endswith(f"<tbody><tr>{cells}</tr></tbody></table>")
+
+
+def test_a_brace_no_mention_reads_counts_its_pipe_as_a_cell_boundary() -> None:
+    """046-AC4: `_@{Ann|x}` opening no span is three cells over a three-cell delimiter (GFM), and a code span
+    opened in one cell and closed in another reads no mention between them: every `|` splits."""
+    assert _md("| _@{Ann|x} | c |\n|-|-|-|", True) == (
+        "<table><thead><tr><th>_@{Ann</th><th>x}</th><th>c</th></tr></thead></table>"
+    )
+    assert _md("| h | i | j | k |\n|-|-|-|-|\n| `x | @{a|b} | y` |", True).endswith(
+        "<tbody><tr><td>`x</td><td>@{a</td><td>b}</td><td>y`</td></tr></tbody></table>"
+    )
+
+
+def _unread(where: str, mention: str) -> str:
+    return (
+        f"{where}: {mention} is not read as a mention (markup crossing a |): escape that | as \\| or close "
+        "the markup inside the cell"
+    )
+
+
+# The refusals a table adds (spec 046), as every sender gives them back: (text, reason).
+TABLE_REFUSALS = [
+    ("a|b\n-|-\n1|2|3", "table row 1 has more cells than its header"),
+    ("| `a|b` @{Ann Lee|x} `x` |\n|-|-|", _unread("table header, cell 2", "@{Ann Lee|x}")),
+]
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        TABLE_REFUSALS[1],  # a code span crossing the `|`
+        ("| _@{Ann Lee|x} | b_ |\n|-|-|", _unread("table header, cell 1", "@{Ann Lee|x}")),  # an italic span
+        ("| [a|b](https://x)@{Ann Lee|z} |\n|-|-|", _unread("table header, cell 2", "@{Ann Lee|z}")),  # a URL
+        ("*https://e.com/|@{`[@{ |}\n|-|-|", _unread("table header, cell 2", "@{ |}")),  # another `@{` read
+        ("| h | i |\n|-|-|\n| `a|b` @{Ann Lee|x} `x` |", _unread("table row 1, cell 2", "@{Ann Lee|x}")),
+    ],
+)
+def test_a_kept_mention_its_cell_does_not_read_refuses_the_row(text: str, reason: str) -> None:
+    """046-AC4: a `@{Who|label}` the line reads as a mention, kept whole, that its own cell reads otherwise
+    (markup crossing a `|`) refuses the send, naming the cell and the mention, rather than going out as text
+    or code."""
+    for compose_it in (lambda: _resolved(text), lambda: _md(text, True)):
+        with pytest.raises(ValueError) as refused:
+            compose_it()
+        assert str(refused.value) == reason
+
+
+@pytest.mark.parametrize(
+    "rows", ["\\\\- a | b\n|-|-|", "  \\\\- a | b\n|-|-|", "\\\\> q | b\n|-|-|", "  \\\\> q | b\n|-|-|"]
+)
+def test_a_first_cell_at_the_line_start_reads_its_backslashes_as_a_text_line(rows: str) -> None:
+    """046-AC4: `\\\\` before a leading marker reads as on a text line (`lead`), indent included, in the
+    header and in a body row; a cell after a leading `|` is no line start."""
+    first = rows.split(" |")[0]
+    line = _md(first, True).lstrip(" ")
+    assert _md(rows, True).startswith(f"<table><thead><tr><th>{line}</th>")
+    body = f"| h | i |\n|-|-|\n{rows.split(chr(10))[0]}"
+    assert _md(body, True).endswith(f"<tbody><tr><td>{line}</td><td>b</td></tr></tbody></table>")
+    piped = "| " + rows.lstrip(" ")
+    assert _md(piped, True).startswith(f"<table><thead><tr><th>{_md(first.lstrip(' '), False)}</th>")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "\\- a | b\n|-|-|\n\\> q | @Ann",
+            "<table><thead><tr><th>- a</th><th>b</th></tr></thead>"
+            f"<tbody><tr><td>&gt; q</td><td>{_span(0, 'Ann')}</td></tr></tbody></table>",
+        ),
+        (
+            "\\> q | @Ann\n|-|-|\n\\- a | b",
+            f"<table><thead><tr><th>&gt; q</th><th>{_span(0, 'Ann')}</th></tr></thead>"
+            "<tbody><tr><td>- a</td><td>b</td></tr></tbody></table>",
+        ),
+    ],
+)
+def test_a_row_drops_the_backslash_of_a_leading_marker_as_a_text_line(text: str, expected: str) -> None:
+    """046-AC4: `\\- ` and `\\> ` open a row as they open a text line: the marker shows, its `\\` does not,
+    and a mention after it keeps its offset (a page's pick there stands)."""
+    at = text.index("@")
+    assert compose.mention_ats(text) == [at]
+    picks = [_pick_at(at, "8:orgid:moore", "Ann Moore")]
+    found = compose.resolve_mentions(text, [*ROSTER, MOORE], GROUP, ME, picks=picks)
+    assert [p["mri"] for p in found] == ["8:orgid:moore"]
+    assert _resolved(text)[0] == expected
+
+
+def test_crlf_from_an_agent_reads_as_lf() -> None:
+    """046-AC1: MCP/CLI text with CRLF line ends posts the same table and list as with LF."""
+
+    def unused() -> Any:
+        raise AssertionError("no @ to resolve")
+
+    text = "intro\r\n| a | b |\r\n| --- | --- |\r\n| 1 | 2 |\r\n- x\r\n- y"
+    assert compose.render_outgoing(text, GROUP, unused, unused) == (
+        f"intro{AC1_HTML}<ul><li>x</li><li>y</li></ul>",
+        None,
+    )
+
+
+def test_an_escaped_pipe_is_a_literal_pipe_in_text_and_code() -> None:
+    """046-AC5: `\\|` stays in its cell as `|`, in a code span and a link too (GFM)."""
+    text = (
+        "| a |\n| - |\n| a \\| b |\n| `x \\| y` |\n| [l \\| m](https://x/a\\|b) |\n| see https://x/a\\|b. |"
+    )
+    assert _md(text, True) == (
+        "<table><thead><tr><th>a</th></tr></thead><tbody><tr><td>a | b</td></tr>"
+        "<tr><td><code>x | y</code></td></tr>"
+        '<tr><td><a href="https://x/a|b">l | m</a></td></tr>'
+        '<tr><td>see <a href="https://x/a|b">https://x/a|b</a>.</td></tr></tbody></table>'
+    )
+    # An unescaped `|` still ends the cell, inside a URL too (GFM).
+    assert _md("| a | b |\n|-|-|\n| https://x/a|b |", True).endswith(
+        '<tr><td><a href="https://x/a">https://x/a</a></td><td>b</td></tr></tbody></table>'
+    )
+
+
+def test_a_cell_ending_in_a_backslash_pair_before_its_pipe_shows_one() -> None:
+    """046-AC5: a lone `\\` there would escape the pipe, so `\\\\|` is one backslash, then the cell ends."""
+    assert _md("| a \\\\| b |\n|---|---|", True) == (
+        "<table><thead><tr><th>a \\</th><th>b</th></tr></thead></table>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("intro\n| a | b |\n|---|---|\n| 1 | 2 |\nafter", f"intro{AC1_HTML}after"),
+        ("intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nafter", f"intro<br>{AC1_HTML}<br>after"),
+        ("| a | b |\n|---|---|\n| 1 | 2 |\nafter\nmore", f"{AC1_HTML}after<br>more"),
+    ],
+)
+def test_text_around_a_table_joins_it_as_around_a_list(text: str, expected: str) -> None:
+    """046-AC6: no `<br>` between a text line and the table; a blank line is one, as before a list."""
+    assert _md(text, True) == expected
+    assert _md(text.replace("| a | b |\n|---|---|\n| 1 | 2 |", "- x"), True) == expected.replace(
+        AC1_HTML, "<ul><li>x</li></ul>"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "before"),
+    [
+        ("a | b\nno delimiter\n1 | 2", "a | b<br>no delimiter<br>1 | 2"),
+        ("| a | b |\n| --- | --- | --- |", "| a | b |<br>| --- | --- | --- |"),
+        ("| a | b |\n| --- |", "| a | b |<br>| --- |"),
+        ("```\n| a | b |\n| --- | --- |\n```", "<pre><code>| a | b |\n| --- | --- |</code></pre>"),
+        ("| a | b |\n| :: | -- |", "| a | b |<br>| :: | -- |"),
+        ("| a | b |\n| -x- | --- |", "| a | b |<br>| -x- | --- |"),
+        ("---|---", "---|---"),
+        ("a | b", "a | b"),
+        ("> a | b\n> --- | ---", "<blockquote>a | b<br>--- | ---</blockquote>"),
+        ("- a | b\n- --- | ---", "<ul><li>a | b</li><li>--- | ---</li></ul>"),
+        ("> a | b\n--- | ---", "<blockquote>a | b</blockquote>--- | ---"),
+        ("a | b\n- | -", "a | b<ul><li>| -</li></ul>"),
+        ("Results |\n---", "Results |<br>---"),  # a delimiter row without `|`
+        ("cat foo |\n-", "cat foo |<br>-"),
+        ("@{Ann Lee|Ann}\n|-|", "@{Ann Lee|Ann}<br>|-|"),  # the header's `|` is its mention's
+    ],
+)
+def test_pipes_that_open_no_table_render_as_today(text: str, before: str) -> None:
+    """046-AC7: no delimiter row, another cell count, a fenced block, a delimiter cell without `-` or `|`, a
+    lone delimiter row, a quote or a list: the HTML compose gave before tables."""
+    assert _md(text, True) == before
+
+
+@pytest.mark.parametrize(
+    ("after", "expected"),
+    [
+        ("- x | y", "<ul><li>x | y</li></ul>"),
+        ("> q | z", "<blockquote>q | z</blockquote>"),
+        ("```a|b\nq|w\n```", "<pre><code>q|w</code></pre>"),
+        ("@{Ann Lee|Ann}", _span(0, "Ann")),  # its only `|` is the mention's: no splitting one
+    ],
+)
+def test_a_list_quote_fence_or_line_without_a_splitting_pipe_ends_a_table(after: str, expected: str) -> None:
+    """046-AC7: a list item, a quote, a fenced block or a line whose `|` are a mention's after the rows is
+    that block or line, not a row."""
+    assert (
+        _resolved("| a |\n|---|\n" + after)[0]
+        == f"<table><thead><tr><th>a</th></tr></thead></table>{expected}"
+    )
+
+
+def test_an_escaped_pipe_outside_a_table_is_a_pipe() -> None:
+    """046-AC5: `|` is escapable everywhere: `\\|` gives `|`, `\\\\|` a backslash and a pipe."""
+    assert _md("a \\| b \\\\| c", True) == "a | b \\| c"
+    assert _md("a \\| b", False) == "a | b"
+
+
+def test_short_rows_are_padded_long_ones_refused() -> None:
+    """046-AC8: a short body row gets empty cells; a long one refuses the send, its row number given."""
+    assert _md("| a | b |\n|---|---|\n| 1 |", True) == (
+        "<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td></td></tr></tbody></table>"
+    )
+    with pytest.raises(ValueError, match="^table row 2 has more cells than its header$"):
+        _md("| a | b |\n|---|---|\n| 1 | 2 |\n| 1 | 2 | 3 |", True)
+    with pytest.raises(ValueError, match="^table row 1 has more cells than its header$"):
+        compose.render_outgoing("a | b\n--|--\n1|2|3", GROUP, lambda: ROSTER, lambda: ME)
+
+
+def test_the_message_that_prompted_tables_sends_one() -> None:
+    """046-AC2, AC6: the agent's message (indented rows, bold cells) sent by MCP/CLI posts a table."""
+
+    def unused() -> Any:
+        raise AssertionError("no @ to resolve")
+
+    text = (
+        "Two columns...\n\n | Fruit | Question it answers | Source |\n | --- | --- | --- |\n"
+        " | **Apple** (red / green) | **Is it ripe** ? | Shop |\n"
+        " | **Pear** (soft) | **Is it sweet ?** | taste and smell |"
+    )
+    content, props = compose.render_outgoing(text, GROUP, unused, unused)
+    assert props is None
+    assert content == (
+        "Two columns...<br><table><thead><tr><th>Fruit</th><th>Question it answers</th>"
+        "<th>Source</th></tr></thead><tbody>"
+        "<tr><td><b>Apple</b> (red / green)</td><td><b>Is it ripe</b> ?</td><td>Shop</td></tr>"
+        "<tr><td><b>Pear</b> (soft)</td><td><b>Is it sweet ?</b></td>"
+        "<td>taste and smell</td></tr></tbody></table>"
+    )
+
+
+def test_pipe_heavy_text_stays_linear() -> None:
+    """046 (complexity): 28 KB of `|a|b|` rows between non-delimiter lines, one long table, a long
+    almost-delimiter row, and long rows of `@{`, `_`, code and URLs, read whole for their mentions, compose
+    in under 0.5 s each."""
+    texts = [
+        "\n".join("|a|b|" if n % 2 else "|-x-|" for n in range(compose.MAX_TEXT // 6)),
+        "|a|b|\n|-|-|\n" + "\n".join(["|\\|a|b|"] * (compose.MAX_TEXT // 9)),
+        "| a |\n" + "-" * (compose.MAX_TEXT - 10) + "x",
+        "|" * compose.MAX_TEXT,
+        "|a|b|\n|-|-|\n" + "|@{" * (compose.MAX_TEXT // 3 - 5),
+        "|a|b|\n|-|-|\n" + "@{|}" * (compose.MAX_TEXT // 4 - 4),
+        "|a|b|\n|-|-|\n" + "| @{" * (compose.MAX_TEXT // 4 - 4) + "}",
+        "| a |\n|-|\n|" + "https://x\\|" * (compose.MAX_TEXT // 12),
+        *(
+            "|a|b|\n|-|-|\n" + piece * ((compose.MAX_TEXT - 12) // len(piece))
+            for piece in ("| _@{a|b}_ `x|y` https://x/@{c|d} ", "| _@{a|", "`@{a|b}|", "|@{a|b}", "_*`@{|")
+        ),
+        "|a|b|\n|-|-|\n" + "\n".join(["|@{a|b}|x|"] * (compose.MAX_TEXT // 11 - 2)),
+        "|" + "@{a|b}|" * 1500 + "\n|" + "-|" * 1500,  # every header cell re-read for its mention
+        "|" + "h|" * 1400 + "\n|" + "-|" * 1400 + "\n|" + "@{a|b}|" * 1400 + "\n|" + "`@{a|b}`|" * 1400,
+    ]
+
+    def timed(text: str) -> None:
+        with contextlib.suppress(ValueError):  # a long row is refused: as costly to find
+            _md(text, True)
+
+    for text in texts:
+        assert len(text) <= compose.MAX_TEXT
+        assert _best_ms(lambda text=text: timed(text)) < 500

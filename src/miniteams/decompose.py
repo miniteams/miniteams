@@ -18,6 +18,8 @@ from .compose import (
     _URL_TRAIL,
     EMOJI_NAME_RE,
     ESCAPABLE,
+    MAX_NAME,
+    MAX_TEXT,
     _indent,
     _literal,
     _word,
@@ -47,8 +49,12 @@ _MENTION_SPAN = frozenset(("itemscope", "itemtype", "itemid"))
 _NAMES_START = re.compile(r"[\w{]")
 _LINK = frozenset(("href", "rel", "target", "title", "itemtype", "itemid"))
 _HYPERLINK = "http://schema.skype.com/HyperLink"  # a Teams link (its preview lives in properties)
+_TABLE = "a table"
+# Compose's table (spec 046): each part's children; a part out of its place is no table compose writes.
+_TABLE_PARTS = {"table": ("thead", "tbody"), "thead": ("tr",), "tbody": ("tr",), "tr": ("th", "td")}
+_ALIGNS = {"": "---", "text-align:center": ":-:", "text-align:right": "--:"}  # a cell's style → its rule
 _BLOCKED = {
-    **dict.fromkeys(("table", "thead", "tbody", "tr", "td", "th"), "a table"),
+    **dict.fromkeys(("thead", "tbody", "tr", "td", "th"), _TABLE),
     **dict.fromkeys(("h1", "h2", "h3", "h4", "h5", "h6"), "a heading"),
     "u": "underline",
     "ins": "underline",
@@ -63,6 +69,7 @@ _NESTED = "a nested list"  # what compose cannot write around a sublist: text af
 # | ("mention", everyone, mri, typed) | ("emoji", name, object id); typed: what follows the `@`
 type Token = tuple[Any, ...]
 # ("line", tokens) | ("blockquote", lines) | ("ul" | "ol", items) | ("pre", code)
+# | ("table", (("thead" | "tbody", (("tr", ((th | td, style, tokens), ...)), ...)), ...))
 type Block = tuple[str, Any]
 # A list item: (parts, sublists): its text's lines split at each <br>, each sublist ("ul" | "ol", items),
 # after the item's text (spec 040).
@@ -98,7 +105,7 @@ class _Refused(Exception):
 @dataclass(slots=True)
 class _Frame:
     tag: str
-    kind: str  # lines | mark | raw | list | container | skip | emoji (no content) | animated
+    kind: str  # lines | mark | raw | list | container | skip | emoji (no content) | animated | table | cell
     items: list[Any] = field(default_factory=list)  # lines: blocks; mark: tokens; list: items
     cur: list[Token] | None = None  # lines: the open text line
     attrs: dict[str, str] = field(default_factory=dict)
@@ -127,6 +134,13 @@ class _Reader(HTMLParser):
         self.mentions, self.emojis, self.names = mentions, emojis, names
         self.stack = [_Frame("", "lines")]
         self.images: list[KeptImage] = []
+        self.held: str | None = None  # a cell's own refusal, given once its table is known to be well formed
+
+    def _refuse(self, reason: str) -> None:
+        """A mention or emoji refused in a cell waits for its table's end: a misshapen table is "a table"."""
+        if not any(f.kind == "cell" for f in self.stack):
+            raise _Refused(reason)
+        self.held = self.held or reason
 
     @property
     def root(self) -> _Frame:
@@ -149,7 +163,7 @@ class _Reader(HTMLParser):
         if target.kind == "mark":
             _add(target.items, token)
             return
-        if target.kind != "lines":
+        if target.kind not in ("lines", "cell"):
             raise _Refused(OTHER)
         if target.subs:
             raise _Refused(_NESTED)  # compose writes no text after an item's sublist
@@ -207,6 +221,23 @@ class _Reader(HTMLParser):
             raise _Refused(OTHER)
         if top.kind == "list" and tag != "li":
             raise _Refused(_NESTED if tag in ("ul", "ol") else OTHER)
+        if top.kind == "table":
+            # Bare parts, a cell's alignment at most, in compose's order; the round trip is a safety net.
+            cell = tag in ("th", "td")
+            if (
+                tag not in _TABLE_PARTS[top.tag]
+                or a
+                and not (cell and a.keys() == {"style"} and a["style"] in _ALIGNS)
+                or not self._fits(tag, a.get("style", ""))
+            ):
+                raise _Refused(_TABLE)
+            self._push(tag, "cell" if cell else "table", a)
+            return
+        if tag == "table":
+            if a or any(f.kind != "container" for f in self.stack[1:]):
+                raise _Refused(_TABLE)  # compose writes bare tables between lines only
+            self._block(tag, "table")
+            return
         if tag in _BLOCKED:
             raise _Refused(_BLOCKED[tag])
         if (
@@ -301,7 +332,8 @@ class _Reader(HTMLParser):
             _only(a, _EMOJI_IMG)
             name, _, oid = a.get("itemid", "").partition(";")
             if not EMOJI_NAME_RE.fullmatch(name) or self.emojis.get(name) != oid:
-                raise _Refused("a custom emoji miniteams does not know")
+                self._refuse("a custom emoji miniteams does not know")
+                return
             self._inline(("emoji", name, oid))
         elif itemtype.endswith("/AMSImage"):
             # Only after the text, alone on its own lines: how miniteams posts them.
@@ -331,6 +363,14 @@ class _Reader(HTMLParser):
         text = "".join(frame.items) if frame.kind == "raw" else ""
         if frame.kind == "mark":
             self._inline((_MARKS[tag], tuple(frame.items)))
+        elif frame.kind == "cell":
+            self.stack[-1].items.append((tag, frame.attrs.get("style", ""), _urls(tuple(frame.cur or ()))))
+        elif frame.kind == "table":
+            if not self._complete(frame):
+                raise _Refused(_TABLE)
+            (self.root.items if tag == "table" else self.stack[-1].items).append((tag, tuple(frame.items)))
+            if tag == "table" and self.held:
+                raise _Refused(self.held)
         elif frame.kind == "container":
             lines = self._lines()
             if lines.cur == []:
@@ -362,23 +402,53 @@ class _Reader(HTMLParser):
             parent = self.stack[-1]
             (parent.subs if parent.tag == "li" else self.root.items).append((tag, tuple(frame.items)))
 
+    def _fits(self, tag: str, style: str) -> bool:
+        """Whether `tag` opens where compose writes it: `thead` first, one header row of `th`, then one
+        `tbody` of `td` rows, no longer than the header, each cell styled as its column."""
+        top = self.stack[-1]
+        if tag == "thead":
+            return not top.items
+        if tag == "tbody":
+            return [part for part, _ in top.items] == ["thead"]
+        if tag == "tr":
+            return top.tag == "tbody" or not top.items
+        if self.stack[-2].tag == "thead":
+            return tag == "th"
+        head = _head(self.stack[-3])
+        return tag == "td" and len(top.items) < len(head) and head[len(top.items)][1] == style
+
+    def _complete(self, frame: _Frame) -> bool:
+        """Whether a closing part holds what compose writes: a header row a cell, a body row the header's
+        count (compose pads a short one), a section a row, a table its header."""
+        if frame.tag != "tr" or self.stack[-1].tag == "thead":
+            return bool(frame.items)
+        return len(frame.items) == len(_head(self.stack[-2]))
+
     def _mention(self, itemid: str, label: str) -> None:
         entry = self.mentions.get(itemid)
         kind = str(entry.get("mentionType") or "") if entry else ""
-        if entry is None or kind not in ("person", "everyone"):
-            raise _Refused("a tag or team mention" if entry else OTHER)
+        if entry is None or len(label) > MAX_NAME:
+            raise _Refused(OTHER)  # a label compose would refuse as a name: no `{label|label}` to write
+        if kind not in ("person", "everyone"):
+            self._refuse("a tag or team mention")
+            return
         mri = str(entry.get("mri") or "")
         # Spec 033: a person always comes back braced, `{Full Name|label}`, or `{label|label}` with the name
         # unknown (or one a `{…}` cannot hold): one spelling for one person, which no name read on save can
         # extend. A label no `{…}` can hold would come back bare, readable as someone else: not offered.
         if kind == "person" and not plain_label(label):
-            raise _Refused(MISREAD)
+            self._refuse(MISREAD)
+            return
         name = brace_name(self.names.get(mri, ""))
         typed = f"{{{name or label}|{label}}}" if kind == "person" else label
         self._inline(("mention", kind == "everyone", mri, typed))
 
     def handle_data(self, data: str) -> None:
         top = self.stack[-1]
+        if top.kind == "table":
+            if data.strip(_IGNORED):
+                raise _Refused(_TABLE)
+            return  # Teams' line ends between a table's parts
         if top.kind == "raw":
             top.items.append(data if top.tag == "pre" else data.replace("\n", " "))
             return
@@ -390,8 +460,9 @@ class _Reader(HTMLParser):
             raw.items.append(data if raw.tag == "pre" else data.replace("\n", " "))
             return
         target = self._target()
-        if target.tag == "li" and target.items and not target.cur:
-            data = data.lstrip(_IGNORED)  # a line's start after a <br>: Teams' `\r\n` layout renders nothing
+        if target.kind == "lines" and not target.cur:
+            # A line's start after a <br>, or after a block: Teams' `\r\n` layout renders nothing.
+            data = data.lstrip(_IGNORED if target.tag == "li" and target.items else "\r\n")
         # Layout whitespace: between blocks, or leading a line (where HTML renders none).
         if not data.strip(_IGNORED) and (
             target.kind == "list" or self.images or target.kind == "lines" and not target.cur
@@ -404,8 +475,18 @@ class _Reader(HTMLParser):
         if len(self.stack) > 1:
             raise _Refused(OTHER)
         self._flush(self.root)
-        urls = {"pre": lambda b: b, "line": _urls, "blockquote": lambda b: tuple(map(_urls, b))}
-        return [(kind, urls.get(kind, _item_urls)(body)) for kind, body in self.root.items]
+        urls = {
+            "line": _urls,
+            "blockquote": lambda b: tuple(map(_urls, b)),
+            "ul": _item_urls,
+            "ol": _item_urls,
+        }
+        return [(kind, urls.get(kind, lambda b: b)(body)) for kind, body in self.root.items]
+
+
+def _head(table: _Frame) -> tuple[Any, ...]:
+    """The cells of an open table's header row: (thead, ((tr, cells),)) is its first part."""
+    return tuple(table.items[0][1][0][1])
 
 
 def _item_urls(items: tuple[Item, ...]) -> tuple[Item, ...]:
@@ -441,13 +522,21 @@ def _read(
     entries = json_list(props.get("mentions"))
     mentions = {str(e.get("itemid")): e for e in entries if isinstance(e, dict)}
     reader = _Reader(mentions, emojis, names or {})
-    reader.feed(content)
-    return reader.blocks(), reader.images
+    try:
+        reader.feed(content)
+        return reader.blocks(), reader.images
+    except _Refused:
+        # In a table, what compose cannot write there is the table's shape (a cell's own reason waits).
+        if any(f.kind in ("table", "cell") for f in reader.stack):
+            raise _Refused(_TABLE) from None
+        raise
 
 
-def _escape(seg: str, wide: bool, line_start: bool, following: str, after_url: bool = False) -> str:
+def _escape(
+    seg: str, wide: bool, line_start: bool, following: str, after_url: bool = False, cell: bool = False
+) -> str:
     """`seg` (plain text, no URL, `following` the markdown after it) as composer text: a character
-    compose would read as markup gets a backslash; `wide` escapes every one of them."""
+    compose would read as markup gets a backslash; `wide` escapes every one of them, `cell` every `|`."""
     out: list[str] = []
     i, n = 0, len(seg)
     link_end = seg.rfind("](")  # past it a `[` cannot open a link
@@ -481,7 +570,8 @@ def _escape(seg: str, wide: bool, line_start: bool, following: str, after_url: b
             and not _word(seg[i - 1 : i] or " ")
             and (wide or _NAMES_START.match(seg[i + 1 : i + 2] or following[:1] or " ") is not None)
         )
-        if ch == "`" or (ch == "[" and (wide or i < link_end)) or at:
+        # `|` in a cell, or wide (table-shaped text composes as a table): plain `a | b` reads better bare.
+        if ch == "`" or (ch == "[" and (wide or i < link_end)) or at or (ch == "|" and (wide or cell)):
             out.append("\\" + ch)
         elif ch == "\\":
             j = i
@@ -508,13 +598,14 @@ def _escape(seg: str, wide: bool, line_start: bool, following: str, after_url: b
     return "".join(out)
 
 
-def _text_md(text: str, wide: bool, line_start: bool, following: str) -> str:
+def _text_md(text: str, wide: bool, line_start: bool, following: str, cell: bool) -> str:
     out: list[str] = []
     pos = 0
     for m in _URL_RE.finditer(text):  # compose reads a bare URL whole, backslashes included
-        out += (_escape(text[pos : m.start()], wide, line_start and pos == 0, "h", pos > 0), m.group())
+        seg = _escape(text[pos : m.start()], wide, line_start and pos == 0, "h", pos > 0, cell)
+        out += (seg, _piped(m.group(), cell))
         pos = m.end()
-    out.append(_escape(text[pos:], wide, line_start and pos == 0, following, pos > 0))
+    out.append(_escape(text[pos:], wide, line_start and pos == 0, following, pos > 0, cell))
     return "".join(out)
 
 
@@ -552,10 +643,21 @@ def _joined(tokens: tuple[Token, ...]) -> tuple[Token, ...]:
     return tuple(out)
 
 
+def _piped(raw: str, cell: bool) -> str:
+    """Text compose takes raw (code, a link, a URL) as a table cell holds it: `\\|` for `|` (GFM)."""
+    return raw.replace("|", "\\|") if cell else raw
+
+
 def _inline_md(
-    tokens: tuple[Token, ...], wide: bool, italic: str, line_start: bool = False, following: str = ""
+    tokens: tuple[Token, ...],
+    wide: bool,
+    italic: str,
+    line_start: bool = False,
+    following: str = "",
+    cell: bool = False,
 ) -> str:
-    """Right to left: a text's last backslash depends on the markdown that follows it."""
+    """Right to left: a text's last backslash depends on the markdown that follows it. `cell`: in a table
+    cell, where every `|` is escaped."""
     markers = {**_MARKERS, "i": italic}
     tokens = _joined(tokens)
     out: list[str] = []
@@ -563,18 +665,19 @@ def _inline_md(
         token, after = tokens[n], out[-1][:1] if out else following
         kind = token[0]
         if kind == "text":
-            out.append(_text_md(token[1], wide, line_start and n == 0, after))
+            out.append(_text_md(token[1], wide, line_start and n == 0, after, cell))
         elif kind in markers:
             mark = markers[kind]
             # An italic inside an italic takes the other marker, or the inner one would close the outer.
             inner = _ITALICS[_ITALICS.index(italic) - 1] if kind == "i" else italic
-            out.append(mark + _inline_md(token[1], wide, inner, following=mark[0]) + mark)
+            out.append(mark + _inline_md(token[1], wide, inner, following=mark[0], cell=cell) + mark)
         elif kind == "code":
-            out.append(f"`{token[1]}`")
+            out.append(f"`{_piped(token[1], cell)}`")
         elif kind == "a":
-            out.append(f"[{token[2]}]({token[1]})")
+            out.append(f"[{_piped(token[2], cell)}]({_piped(token[1], cell)})")
         elif kind == "url":
-            out.append(token[1] if _bare(token[1], out, following) else f"[{token[1]}]({token[1]})")
+            url = _piped(token[1], cell)
+            out.append(url if _bare(url, out, following) else f"[{url}]({url})")
         elif kind == "mention":
             out.append("@everyone" if token[1] else f"@{token[3]}")
         else:
@@ -598,6 +701,8 @@ def _markdown(blocks: list[Block], wide: bool, italic: str) -> str:
             out += (f"> {_inline_md(item, wide, italic)}" for item in body)
         elif kind in ("ul", "ol"):
             _list_md(kind, body, wide, italic, "", out)
+        elif kind == "table":
+            out += _table_md(body, wide, italic)
         else:
             out.append(f"```\n{body}\n```")
         prev = kind
@@ -618,6 +723,26 @@ def _list_md(kind: str, items: tuple[Item, ...], wide: bool, italic: str, pad: s
         out.append(pad + marker + "\\\n".join(lines))
         for sub_kind, sub in subs:
             _list_md(sub_kind, sub, wide, italic, pad + "  ", out)
+
+
+def _table_md(sections: tuple[Any, ...], wide: bool, italic: str) -> list[str]:
+    """GFM lines, the first row the header; a table compose would write otherwise fails the round trip."""
+    rows = [cells for _, section in sections for _, cells in section]
+
+    def line(cells: list[str]) -> str:
+        return "| " + " | ".join(cells) + " |"
+
+    def row(cells: tuple[Any, ...]) -> list[str]:
+        return [_inline_md(tokens, wide, italic, following=" ", cell=True) for _, _, tokens in cells]
+
+    def body(cells: tuple[Any, ...]) -> str:
+        md = row(cells)
+        while len(md) > 1 and not md[-1]:
+            md.pop()  # compose pads a short row: the row as typed
+        return line(md)
+
+    rules = [_ALIGNS[style] for _, style, _ in rows[0]]
+    return [line(row(rows[0])), line(rules), *map(body, rows[1:])]
 
 
 def brace_name(name: str) -> str:
@@ -654,6 +779,11 @@ def _picks(blocks: list[Block]) -> list[dict[str, Any]]:
         elif kind == "blockquote":
             for line in body:
                 walk(line)
+        elif kind == "table":
+            for _, section in body:
+                for _, cells in section:
+                    for _, _, tokens in cells:
+                        walk(tokens)
         elif kind != "pre":
             items(body)
     return picks
@@ -756,18 +886,26 @@ def decompose(
         picks = _picks(blocks)
         if _alike(picks):
             return MISREAD
+        refused, composed_any = OTHER, False
         for wide in (False, True):
             for italic in _ITALICS:
                 text = _markdown(blocks, wide, italic)
                 try:
                     composed, composed_props = compose_html(text, picks, emojis, full=True)
-                except ValueError:
-                    return "too long"
+                except ValueError as exc:
+                    if len(text) > MAX_TEXT:
+                        return "too long"
+                    refused = str(exc)  # this spelling's (a table row too long), or every one's
+                    continue
                 if _read(composed, composed_props or {}, emojis, names) == (blocks, []):
                     return Editable(text, _anchor(text, picks), quotes, images)
+                composed_any = True
+        if not composed_any:
+            return refused  # what compose refuses in every spelling (too many mentions)
+        # A table no spelling gives back: one GFM cannot write (no header, a short row, a column's styles).
+        return _TABLE if any(kind == "table" for kind, _ in blocks) else OTHER
     except _Refused as exc:
         return str(exc)
-    return OTHER
 
 
 def _anchor(text: str, picks: list[dict[str, Any]]) -> list[dict[str, Any]]:

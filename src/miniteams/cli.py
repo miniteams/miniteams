@@ -119,7 +119,6 @@ def cmd_send(settings: Settings, args: argparse.Namespace) -> int:
         log.error("send_no_input", hint="provide TEXT, --file, --image or --attach")
         return 2
 
-    from .compose import holds_mention
     from .send import too_long
 
     # Before auth and uploads: nothing to clean up after. An `@Name` needs the roster, hence the token:
@@ -130,7 +129,7 @@ def cmd_send(settings: Settings, args: argparse.Namespace) -> int:
             log.error("send_too_long", hint="Teams caps a message at 28 KiB of HTML")
             return 2
     elif (
-        not holds_mention(text)
+        not _holds_mention(text)
         # Without an `@Name` render_outgoing asks neither the roster nor me.
         and (rendered := _rendered(text, args.thread, lambda: None, lambda: "")) is None
     ):
@@ -152,6 +151,16 @@ def cmd_send(settings: Settings, args: argparse.Namespace) -> int:
             log.error("send_bad_file", error=str(exc))
             return 2
         return _send(settings, args, text, rendered, images, attached)
+
+
+def _holds_mention(text: str) -> bool:
+    """compose.holds_mention; False for a text compose refuses: _rendered then logs why, before any login."""
+    from .compose import holds_mention
+
+    try:
+        return holds_mention(text)
+    except ValueError:
+        return False
 
 
 def _rendered(
@@ -291,7 +300,6 @@ def _message_target(args: argparse.Namespace) -> tuple[str, str]:
 
 def cmd_update(settings: Settings, args: argparse.Namespace) -> int:
     """Edit a previously-sent message, identified by id or a Teams deep link, rendered as `send` renders."""
-    from .compose import holds_mention
     from .send import edit_message, too_long
 
     thread_id, message_id = _message_target(args)
@@ -309,7 +317,7 @@ def cmd_update(settings: Settings, args: argparse.Namespace) -> int:
             log.error("update_too_long", hint="Teams caps a message at 28 KiB of HTML")
             return 2
     elif (
-        not holds_mention(text)
+        not _holds_mention(text)
         and (rendered := _rendered(text, thread_id, lambda: None, lambda: "", "update_refused")) is None
     ):
         return 2  # refused before any login, as send does

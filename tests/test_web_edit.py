@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,8 @@ from urllib.parse import quote
 
 import httpx
 import pytest
+import structlog.testing
+from test_compose import TABLE_REFUSALS
 from test_web_chat import ANN, ME, _archive, _at, _chat_socket, _m, _Recorder, _send, _served
 
 from miniteams import chat_verbs as CV
@@ -1387,3 +1390,41 @@ async def test_a_lost_brace_for_someone_gone_keeps_only_their_own_names(
     else:
         assert answer.get("ok"), answer
         assert _sent(writes) == outcome
+
+
+@pytest.mark.parametrize(("text", "reason"), TABLE_REFUSALS)
+async def test_a_table_refusal_is_the_edits_reason(
+    edit_board: W.Board, writes: list[Any], text: str, reason: str
+) -> None:
+    """046-AC8: a table compose refuses comes back as the edit's reason, not a failure; nothing posted."""
+    with structlog.testing.capture_logs() as logs:
+        assert (await _edit(edit_board, "10", text, keep_quotes=[], keep_images=[]))["error"] == reason
+    assert [e for e in logs if e["log_level"] == "warning"] == [] and writes == []
+
+
+async def test_a_table_opens_as_gfm_lines_and_saves_the_same(
+    edit_board: W.Board, writes: list[Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """046-AC9, AC11: Teams' copy of a table with a mention in a cell (line ends between its parts) opens as
+    GFM lines, the mention braced and anchored on its `@`; saved untouched it posts the same table and
+    mention entry."""
+    body, props = compose_html(
+        "| who | x |\n|---|:-:|\n| @Ann | a \\| b |", [{"name": "Ann", "mri": ANN}], {}, full=True
+    )
+    teams = {
+        **_message_10(),
+        "content": re.sub(r"(<(?:table|thead|tbody|tr)>|</t\w+>)", "\\1\r\n", body),
+        "properties": props,
+    }
+
+    async def copies(thread_id: str, ids: list[str]) -> dict[str, dict[str, Any]]:
+        return {"10": teams}
+
+    monkeypatch.setattr(edit_board.chat, "_server_copies", copies)
+    opened = await _editable(edit_board, "10")
+    text = "| who | x |\n| --- | :-: |\n| @{Ann Lee|Ann} | a \\| b |"
+    assert (opened["text"], opened["picks"]) == (text, _anchor(text, {"name": "{Ann Lee|Ann}", "mri": ANN}))
+    keep = {"keep_quotes": [], "keep_images": []}
+    assert (await _edit(edit_board, "10", text, mentions=opened["picks"], **keep))["ok"]
+    [(_, _, content, kw)] = writes
+    assert content == body and kw["properties"] == props

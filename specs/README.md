@@ -47,3 +47,4 @@
 | [043](043-emoji-search-inside.md) | Emoji search inside names | shipped |
 | [044](044-meeting-follower.md) | Meeting follower: live personal transcription | shipped |
 | [045](045-search-transcripts.md) | Search the local transcripts | shipped |
+| [046](046-markdown-tables.md) | Markdown tables | shipped |
