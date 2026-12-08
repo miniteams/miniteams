@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 import pytest
-from test_compose import _best_ms
+from test_compose import AC1_HTML, _best_ms
 
 from miniteams import chat_verbs as CV
 from miniteams import compose as compose_mod
@@ -962,3 +962,310 @@ def test_a_span_around_a_label_holding_its_marker_round_trips(tag: str, label: s
     assert compose_html(form.text, form.picks, {}, full=True)[0] == content[3:-4].replace(
         "itemscope ", 'itemscope="" '
     )
+
+
+# --- table-shaped text (spec 046) -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("content", "text", "html_"),
+    [
+        (  # composed bare it is a table: the pipes come back escaped
+            "<p>a | b<br>--- | ---<br>1 | 2</p>",
+            "a \\| b\n--- \\| ---\n1 \\| 2",
+            "a | b<br>--- | ---<br>1 | 2",
+        ),
+        (  # composed bare its row is too long: refused by compose, not "too long"
+            "<p>a|b<br>-|-<br>1|2|3</p>",
+            "a\\|b\n-\\|-\n1\\|2\\|3",
+            "a|b<br>-|-<br>1|2|3",
+        ),
+        ("<p>a \\| b</p>", "a \\\\| b", "a \\| b"),  # a literal `\|` typed before `|` was escapable
+        ("<p>a | b</p>", "a | b", "a | b"),  # an ordinary pipe stays bare
+        ("<p>a\\|b<br>--|--</p>", "a\\\\\\|b\n--\\|--", "a\\|b<br>--|--"),
+    ],
+)
+def test_table_shaped_text_reopens_as_text_that_composes_the_same(
+    content: str, text: str, html_: str
+) -> None:
+    """046 (table-shaped text opened for edit): an existing message whose text a table would read still
+    opens, its pipes escaped only when bare ones would compose a table; the text composes back the same."""
+    form = _form(content)
+    assert form.text == text
+    assert compose_html(form.text, form.picks, EMOJIS, full=True) == (html_, None)
+
+
+def test_a_long_table_shaped_line_reopens_and_a_text_past_the_cap_is_too_long() -> None:
+    """046 (table-shaped text opened for edit): a long line of pipes reopens bare; "too long" only for a
+    text past MAX_TEXT."""
+    line = "a | " * (MAX_HTML_BYTES // 5)
+    assert _form(f"<p>{line}</p>").text == line
+    form = _form(f"<p>{line}<br>-|-</p>")
+    assert compose_html(form.text, [], EMOJIS, full=True)[0] == f"{line}<br>-|-"
+    assert decompose(_msg("<p>" + "`" * (compose_mod.MAX_TEXT // 2 + 1) + "</p>"), EMOJIS) == "too long"
+
+
+def test_a_hostile_table_shaped_message_decomposes_quickly() -> None:
+    """046 (table-shaped text opened for edit): every spelling tried on a 28 KB table-shaped message stays
+    well under a second."""
+    for row in ("a|b<br>-|-<br>", "a | _@{x|y}_ `c|d` https://x/@{e|f}<br>-|-<br>"):
+        rows = row * (MAX_HTML_BYTES // (len(row) + 1))
+        assert isinstance(decompose(_msg(f"<p>{rows}</p>"), EMOJIS), Editable)
+        assert _best_ms(lambda rows=rows: decompose(_msg(f"<p>{rows}</p>"), EMOJIS)) < 1000
+
+
+# --- tables (spec 046 phase 2) --------------------------------------------------------------------
+
+AC4_HEAD = "| h0 | h1 | h2 | h3 | h4 | h5 |\n"
+AC4_ROW = "| **b** | `c` | [l](https://x) | https://x.y/z | :fire: | @{Ann Lee|Ann Lee} |"
+AC5_ROWS = "| a \\| b |\n| `x \\| y` |\n| [l \\| m](https://x/a\\|b) |\n| see https://x/a\\|b. |"
+
+
+@pytest.mark.parametrize(
+    ("typed", "text"),
+    [
+        ("| a | b |\n| --- | --- |\n| 1 | 2 |", None),  # AC1
+        (  # AC3: `:-` is no style, a short row as typed
+            "| a | b | c |\n| :- | :-: | -: |\n| 1 | 2 | 3 |\n| 4 |",
+            "| a | b | c |\n| --- | :-: | --: |\n| 1 | 2 | 3 |\n| 4 |",
+        ),
+        (  # AC4, its mention braced
+            AC4_HEAD + "|---|---|---|---|---|---|\n" + AC4_ROW.replace("{Ann Lee|Ann Lee}", "Ann Lee"),
+            AC4_HEAD + "| --- | --- | --- | --- | --- | --- |\n" + AC4_ROW,
+        ),
+        ("| a |\n| - |\n" + AC5_ROWS, "| a |\n| --- |\n" + AC5_ROWS),  # AC5
+        ("| a |\n| --- |\n| x \\\\ y |\n|  |", None),  # a backslash, an empty row
+        ("| a | b |\n| --- | --- |\n| x \\| [y | @ z |", None),  # only a cell's pipe escaped
+        ("| a |\n| --- |\n| **x \\| y** [z |", None),  # in a span too
+        ("| a | b |\n| --- | --- |\n| https://x/a\\|b | c |", None),  # a URL alone
+        ("intro\n| a | b |\n| --- | --- |\n| 1 | 2 |\nafter", None),
+        ("intro\n\n| a |\n| --- |\n| 1 |\n\nafter\n", None),
+        ("| a |\n| --- |\n| 1 |\n\n| b |\n| --- |\n| 2 |", None),  # two tables in a row
+        ("| a | b |\n| :-: | --: |", None),  # a header alone
+    ],
+)
+def test_a_table_compose_wrote_reopens_as_gfm_lines_and_saves_unchanged(typed: str, text: str | None) -> None:
+    """046-AC9: AC1's, AC3's, AC4's and AC5's tables, and tables among text, open as GFM lines that post
+    the same HTML."""
+    assert _round_trip(typed, [ANN] if "@" in typed else None).text == (text or typed)
+
+
+def test_a_mention_in_a_cell_reopens_braced_and_anchored_on_its_at() -> None:
+    """046-AC9 (spec 033): a mention in a header or body cell reopens as `@{Ann Lee|Ann}`, each pick anchored
+    on its `@`, and posts the same spans and entries."""
+    pick = {"name": "Ann", "mri": ANN["mri"]}
+    composed = compose_html(
+        "| @Ann | x |\n|---|---|\n| **b** \\| y | @Ann |", [pick, pick], EMOJIS, full=True
+    )
+    form = decompose(_msg(composed[0], **(composed[1] or {})), EMOJIS, {ANN["mri"]: "Ann Lee"})
+    assert isinstance(form, Editable), form
+    assert form.text == "| @{Ann Lee|Ann} | x |\n| --- | --- |\n| **b** \\| y | @{Ann Lee|Ann} |"
+    ats = [m.start() for m in re.finditer("@", form.text)]
+    assert form.picks == [{"name": "{Ann Lee|Ann}", "mri": ANN["mri"], "at": at} for at in ats]
+    assert compose_html(form.text, form.picks, EMOJIS, full=True) == composed
+
+
+@pytest.mark.parametrize(
+    ("content", "text"),
+    [
+        (AC1_HTML + "x | y<br>--- | ---", "| a | b |\n| --- | --- |\n| 1 | 2 |\nx \\| y\n--- \\| ---"),
+        ("x | y<br>--- | ---" + AC1_HTML, "x \\| y\n--- \\| ---\n| a | b |\n| --- | --- |\n| 1 | 2 |"),
+        (AC1_HTML + "| z", "| a | b |\n| --- | --- |\n| 1 | 2 |\n\\| z"),
+    ],
+)
+def test_table_shaped_text_beside_a_table_stays_text(content: str, text: str) -> None:
+    """046-AC9: text lines a table would read, around a real one, reopen escaped and stay text."""
+    form = _form(content)
+    assert form.text == text
+    assert compose_html(form.text, form.picks, EMOJIS, full=True) == (content, None)
+
+
+# What Teams gave back for `.scratchpad/046/live/table.md`, sent by `miniteams send` to Notes to self.
+LIVE_TABLE_MD = (
+    "046 live check\n\n| Bloc | Question | Source |\n| --- | :-: | --: |\n"
+    "| **Open** (a / b) | `x \\| y` | Jira |\n| _Status_ | ok |\n\nfin\n"
+)
+LIVE_ECHO = (
+    "046 live check<br>\r\n<table>\r\n<thead>\r\n<tr>\r\n<th>Bloc</th>\r\n"
+    '<th style="text-align:center">Question</th>\r\n<th style="text-align:right">Source</th>\r\n</tr>\r\n'
+    "</thead>\r\n<tbody>\r\n<tr>\r\n<td><b>Open</b> (a / b)</td>\r\n"
+    '<td style="text-align:center"><code>x | y</code></td>\r\n<td style="text-align:right">Jira</td>\r\n'
+    '</tr>\r\n<tr>\r\n<td><i>Status</i></td>\r\n<td style="text-align:center">ok</td>\r\n'
+    '<td style="text-align:right"></td>\r\n</tr>\r\n</tbody>\r\n</table>\r\n<br>\r\nfin<br>'
+)
+
+
+@pytest.mark.parametrize(
+    ("content", "text"),
+    [
+        ("<p>a<br>\r\nb</p>", "a\nb"),
+        ("<p>x</p>\r\n<ul>\r\n<li>i</li>\r\n</ul>\r\ny", "x\n- i\ny"),
+        ("<blockquote>q</blockquote>\r\ny", "> q\ny"),
+        ("a<br>\r\nb<br>\r\n> c", "a\nb\n\\> c"),
+    ],
+)
+def test_the_line_end_teams_adds_after_a_break_starts_no_line(content: str, text: str) -> None:
+    """046: outside tables, the `\r\n` Teams writes after `<br>` and between blocks is no leading space"""
+    assert _form(content).text == text
+
+
+def test_the_table_teams_gave_back_reopens_as_typed() -> None:
+    """046-AC11: Teams' copy of a sent table (a line end after each part and each `<br>`) reopens as the
+    text typed, which posts the HTML sent."""
+    form = _form(LIVE_ECHO)
+    assert form.text == LIVE_TABLE_MD
+    assert compose_html(form.text, form.picks, EMOJIS, full=True) == (LIVE_ECHO.replace("\r\n", ""), None)
+
+
+def _table(head: str, body: str = "") -> str:
+    return f"<table><thead><tr>{head}</tr></thead>{body and f'<tbody><tr>{body}</tr></tbody>'}</table>"
+
+
+NOHEAD = "<table><tbody><tr><td>a</td></tr></tbody></table>"
+CUSTOM = '<img itemtype="http://schema.skype.com/CustomEmoji" itemid="nope;0-weu-d1-x" alt="nope">'
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<table><tbody><tr><td>a</td></tr></tbody></table>",  # AC10: no <thead>
+        "<table><tr><td>a</td></tr></table>",
+        _table('<th colspan="2">a</th>'),  # AC10
+        _table("<th>a</th>", '<td rowspan="2">1</td>'),
+        _table("<th><p>a</p></th>"),  # AC10
+        _table("<th>a</th>", "<td><div>1</div></td>"),
+        (  # AC10: what Teams writes for a pasted table
+            '<div><table itemprop="copy-paste-table"><tbody><tr><td style="width:120px"><p>a</p></td>'
+            "</tr></tbody></table></div>"
+        ),
+        '<table style="width:100%"><thead><tr><th>a</th></tr></thead></table>',
+        _table("<th>a<br>b</th>"),
+        _table("<th>a</th>", '<td><p style="margin-bottom:0px">x</p></td>'),  # pasted from Word
+        _table("<th>a</th>", '<td><span style="color:red">x</span></td>'),
+        _table("<th><h3>a</h3></th>"),
+        _table("<th>a</th>", "<td><u>x</u></td>"),
+        _table("<th>a</th>", "<td>1</td><td>2</td>"),  # a row longer than the header
+        NOHEAD + "<h1>x</h1>",  # the shape refused before what follows
+        NOHEAD + '<p style="margin-left:0">x</p>',
+        _table("<th>a</th><th>b</th>", "<td>1</td>") + "<hr>",
+        f"<table><tbody><tr><td>{CUSTOM}</td></tr></tbody></table>",
+        _table("<th>a</th><th>b</th>", f"<td>{CUSTOM}</td>"),  # the shape refused after the cell
+        _table('<th style="text-align:right">a</th>', '<td style="text-align:center">1</td>'),
+        _table("<th>a</th>", '<td style="text-align:right">1</td>'),
+        "<table><thead><tr><th>a</th></tr></thead><tbody><tr><td>1</td></tr></tbody><tbody><tr><td>2</td></tr>"
+        "</tbody></table>",
+        _table("<th>a</th>", "<td><ul><li>x</li></ul></td>"),
+        _table("<th>a</th>", "<td><pre>x</pre></td>"),
+        _table("<th>a</th>", "<td><blockquote>x</blockquote></td>"),
+        _table("<th>a</th>", f"<td>{_table('<th>b</th>')}</td>"),
+        _table('<th style="text-align:left">a</th>'),
+        _table('<th style="text-align: center">a</th>'),
+        _table('<th style="text-align:center">a</th>', "<td>1</td>"),  # a column's cells styled apart
+        _table("<th>a</th><th>b</th>", "<td>1</td>"),  # a short row compose would pad
+        _table("<td>a</td>"),
+        _table("<th>a</th>", "<th>1</th>"),
+        "<table><thead><tr><th>a</th></tr><tr><th>b</th></tr></thead></table>",  # two header rows
+        "<table><thead><tr><th>a</th></tr></thead><tbody></tbody></table>",
+        "<table><thead><tr><th>a</th></tr></thead><thead><tr><th>b</th></tr></thead></table>",
+        "<table><tbody><tr><td>1</td></tr></tbody><thead><tr><th>a</th></tr></thead></table>",
+        "<table></table>",
+        _table(""),
+        _table("x<th>a</th>"),
+        "<table><thead><tr><th>a</tr></thead></table>",  # misnested
+        "<table><thead><tr><th>a</th></tr></thead>",  # unclosed
+        "<tr><td>a</td></tr>",
+        "<ul><li>x" + _table("<th>a</th>") + "</li></ul>",
+        "<blockquote>" + _table("<th>a</th>") + "</blockquote>",
+        "<p><b>x" + _table("<th>a</th>") + "</b></p>",
+    ],
+)
+@pytest.mark.parametrize("after", ["", "<h1>x</h1>"])
+def test_a_table_compose_does_not_write_is_still_refused(content: str, after: str) -> None:
+    """046-AC10: header-less, merged, styled or pasted tables, block content in a cell, a table in a list or
+    a quote, and any other shape GFM cannot write: "a table", whatever follows it."""
+    assert decompose(_msg(content + after), EMOJIS) == "a table"
+
+
+@pytest.mark.parametrize(
+    ("cell", "props", "reason"),
+    [
+        (_span(0, ""), {"mentions": _mentions(("8:orgid:ann", "person"))}, D.MISREAD),
+        (_span(0, "Ops"), {"mentions": _mentions(("t", "tag"))}, "a tag or team mention"),
+        (CUSTOM, {}, "a custom emoji miniteams does not know"),
+    ],
+)
+@pytest.mark.parametrize("in_table", [False, True])
+def test_a_mention_or_emoji_refusal_keeps_its_reason_in_a_table(
+    cell: str, props: dict[str, Any], reason: str, in_table: bool
+) -> None:
+    """046-AC10: what a cell's mention or emoji refuses is that reason, in a table as on a line; an empty
+    label, which compose would write back as text, is a mention read as someone else."""
+    content = _table("<th>h</th>", f"<td>{cell}</td>") if in_table else f"<p>{cell}</p>"
+    assert decompose(_msg(content, **props), EMOJIS) == reason
+
+
+@pytest.mark.parametrize(
+    ("cell", "props"),
+    [
+        (_span(0, ""), {"mentions": _mentions(("8:orgid:ann", "person"))}),
+        (_span(0, "Ops"), {"mentions": _mentions(("t", "tag"))}),
+    ],
+)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "<table><tbody><tr><td>{}</td></tr></tbody></table>",  # no header, refused before the cell
+        "<table><thead><tr><th>{}</th><th>b</th></tr></thead><tbody><tr><td>1</td></tr></tbody></table>",
+    ],
+)
+def test_a_mention_refused_in_a_misshapen_table_is_a_table(
+    cell: str, props: dict[str, Any], shape: str
+) -> None:
+    """046-AC10: in a table compose cannot write, whether the shape shows before or after the mention, the
+    shape is the reason."""
+    assert decompose(_msg(shape.format(cell), **props), EMOJIS) == "a table"
+
+
+@pytest.mark.parametrize("in_table", [False, True])
+def test_a_mention_label_past_the_name_cap_is_refused(in_table: bool) -> None:
+    """046 review: a Teams label longer than compose takes as a name has no `{label|label}` to write."""
+    span = _span(0, "a" * (compose_mod.MAX_NAME + 1))
+    content = _table("<th>h</th>", f"<td>{span}</td>") if in_table else f"<p>{span}</p>"
+    form = decompose(_msg(content, mentions=_mentions(("8:orgid:ann", "person"))), EMOJIS)
+    assert form == ("a table" if in_table else D.OTHER)
+    ok = _span(0, "a" * compose_mod.MAX_NAME)
+    assert isinstance(
+        decompose(_msg(f"<p>{ok}</p>", mentions=_mentions(("8:orgid:ann", "person"))), EMOJIS), Editable
+    )
+
+
+@pytest.mark.parametrize("in_table", [False, True])
+def test_more_mentions_than_compose_takes_is_its_reason(in_table: bool) -> None:
+    """046 review: 51 mentions, on a line or in a cell, are refused with compose's own reason."""
+    spans = " ".join(_span(n, f"P{n}") for n in range(51))
+    content = _table("<th>h</th>", f"<td>{spans}</td>") if in_table else f"<p>{spans}</p>"
+    props = {"mentions": _mentions(*((f"8:orgid:p{n}", "person") for n in range(51)))}
+    assert decompose(_msg(content, **props), EMOJIS) == "too many mentions (51 > 50)"
+
+
+def test_hostile_tables_decompose_quickly() -> None:
+    """046 (complexity): 28 KB of tables (many cells, 50 mentions, `|` in text, code and URLs), editable or
+    refused after every spelling, stay well under a second."""
+    cell = "<td>a | b <code>x|y</code> https://x/a|b _c_ \\</td>"
+    mentions = _table("<th>h</th>" * 50, f"<td>{_span(0, 'Ann')}</td>" * 50)  # compose's cap: 50
+
+    def fill(unit: str, used: str = "") -> str:
+        return used + unit * ((MAX_HTML_BYTES - len(used)) // len(unit))
+
+    wide = (MAX_HTML_BYTES - 100) // (len(cell) + len("<th>h</th>"))
+    editable = [fill(_table("<th>h</th>", cell), mentions), _table("<th>h</th>" * wide, cell * wide)]
+    refused = [  # a column styled apart, a short row: refused once no spelling gives it back
+        fill(_table('<th style="text-align:right">h</th>', "<td>a|b</td>"), mentions),
+        _table("<th>h</th>" * (wide + 1), cell * wide),
+    ]
+    props = {"mentions": _mentions(("8:orgid:ann", "person"))}
+    for content in editable + refused:
+        assert len(content.encode()) <= MAX_HTML_BYTES
+        form = decompose(_msg(content, **props), EMOJIS)
+        assert isinstance(form, Editable) if content in editable else form == "a table", form
+        assert _best_ms(lambda content=content: decompose(_msg(content, **props), EMOJIS)) < 1000

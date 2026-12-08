@@ -3,6 +3,7 @@
 Pure (spec 012). No backtracking regex: closers are found with `str.find`.
 """
 
+import bisect
 import contextlib
 import functools
 import html
@@ -28,7 +29,7 @@ EMOJI_NAME_RE = re.compile(r"[A-Za-z0-9_+-]{1,64}")  # what `:name:` expands
 _MENTION = "http://schema.skype.com/Mention"
 _CUSTOM_EMOJI = "http://schema.skype.com/CustomEmoji"
 _SPECIAL_RE = re.compile(r"[\\`\[*_~]|https?://|@\{")
-ESCAPABLE = frozenset("\\*_~`[@")  # `\x` gives a literal x; `\\` only where a lone `\` would escape
+ESCAPABLE = frozenset("\\*_~`[@|")  # `\x` gives a literal x; `\\` only where a lone `\` would escape
 _RUN_RE = re.compile(r"\*+|_+|~+")
 # `'` only before a word character: `Hitchhiker's_Guide`, not `'https://a.com/x'|jq`.
 _URL_RE = re.compile(r"https?://(?:[^\s<>\"`']|'(?=\w))+")
@@ -102,10 +103,13 @@ def _escaped(line: str, i: int) -> bool:
     return (i - back) % 2 == 1
 
 
-def _inline(line: str, on_text: OnText, lead: bool = False, after: str = "", base: int = 0) -> str:
+def _inline(
+    line: str, on_text: OnText, lead: bool = False, after: str = "", base: int = 0, cell: bool = False
+) -> str:
     """One line of inline markup; `on_text` renders the plain runs between spans. `lead`: a full-mode
     text line, where `\\` before a block marker is one backslash; `after`: what follows a span's content;
-    `base`: where `line` starts in the text.
+    `base`: where `line` starts in the text; `cell`: a table cell, where `\\|` is a pipe in code and links
+    too (GFM).
 
     Recursion stays shallow: a span's content cannot hold its own unescaped marker (the nearest one
     closes it).
@@ -144,7 +148,13 @@ def _inline(line: str, on_text: OnText, lead: bool = False, after: str = "", bas
         hit: tuple[str, int] | None = None
         ch = line[i]
         if ch == "h":  # a bare URL is no markup, markers and all: on_text links it
-            i = url_m.end() if (url_m := _URL_RE.match(line, i)) else i + 1
+            url_m = _URL_RE.match(line, i)
+            if url_m and cell and "\\|" in url_m.group():
+                # GFM: a pipe in a cell's URL too. Read with the text before it; the run ends with the URL,
+                # which no `@` is read in, so every `@` keeps its offset.
+                out.append(on_text(line[flushed:i] + _cell_text(url_m.group(), cell), base + flushed))
+                flushed = url_m.end()
+            i = url_m.end() if url_m else i + 1
             continue
         if ch == "@":
             # `@{Who|label}` starting a word is read raw up to its `}`, before any markup (spec 033): its own
@@ -161,7 +171,7 @@ def _inline(line: str, on_text: OnText, lead: bool = False, after: str = "", bas
         if ch == "`":
             end = find("`", i + 1)
             if end > i + 1:
-                hit = f"<code>{html.escape(line[i + 1 : end])}</code>", end + 1
+                hit = f"<code>{html.escape(_cell_text(line[i + 1 : end], cell))}</code>", end + 1
         elif ch == "\\":
             if _escape_len(line, i, after, lead):  # none of the escaped characters needs HTML escaping
                 hit = line[i + 1], i + 2
@@ -179,8 +189,8 @@ def _inline(line: str, on_text: OnText, lead: bool = False, after: str = "", bas
                     end = find(")", end + 1)
                     url = line[close + 2 : end]
                 if end > 0 and url.count("(") == url.count(")") <= 1 and _URL_RE.fullmatch(url):
-                    label = html.escape(line[i + 1 : close])
-                    hit = f'<a href="{html.escape(url)}">{label}</a>', end + 1
+                    label = html.escape(_cell_text(line[i + 1 : close], cell))
+                    hit = f'<a href="{html.escape(_cell_text(url, cell))}">{label}</a>', end + 1
                 else:
                     bad_link = close
         else:
@@ -190,7 +200,11 @@ def _inline(line: str, on_text: OnText, lead: bool = False, after: str = "", bas
                     out.append(on_text(line[flushed:i], base + flushed))
                     flushed = i
                     inner = _inline(
-                        line[i + len(marker) : end], on_text, after=marker[0], base=base + i + len(marker)
+                        line[i + len(marker) : end],
+                        on_text,
+                        after=marker[0],
+                        base=base + i + len(marker),
+                        cell=cell,
                     )
                     hit = f"<{tag}>{inner}</{tag}>", end + len(marker)
                     break
@@ -205,6 +219,12 @@ def _inline(line: str, on_text: OnText, lead: bool = False, after: str = "", bas
         i = flushed = hit[1]
     out.append(on_text(line[flushed:], base + flushed))
     return "".join(out)
+
+
+def _cell_text(raw: str, cell: bool) -> str:
+    """Text `_inline` takes raw (code, a link's label and URL, a bare URL), in a table cell without the `\\`
+    of `\\|`."""
+    return raw.replace("\\|", "|") if cell else raw
 
 
 _ATOM_RE = re.compile(r"https?://|[\\`]|@\{")  # what `_inline` reads whole before markup: URL, escape, code
@@ -291,9 +311,127 @@ def _continues(lines: list[str], i: int, cut: int) -> str | None:
     return line if _indent(line) >= cut and line.strip(" \t") and not _list_item(line)[0] else None
 
 
+_ROW_START_RE = re.compile(r" {0,3}[^ \t]")  # a table's first two lines: GFM's indent
+_DELIMITER_RE = re.compile(r"[ \t|:]*-[ \t|:-]*")  # no `-` before the first: linear
+_DELIMITER_CELL_RE = re.compile(r":?-+:?")
+_ALIGN = {(True, True): ' style="text-align:center"', (False, True): ' style="text-align:right"'}
+
+
+def _quoted(line: str) -> bool:
+    return line.startswith("> ") or line == ">"
+
+
+def _cells(line: str) -> tuple[list[tuple[int, int]], list[tuple[int, int]]] | None:
+    """`line`'s table cells as (start, end) in it: split on each unescaped `|` outside a `@{Who|label}` the
+    line's own reading takes as a mention (spec 033; any other `@{` splits as GFM), a leading and a trailing
+    one dropped, spaces and tabs around each cell off; and those mentions, `@` to `}`. None without such a
+    `|`."""
+    kept: list[tuple[int, int]] = []  # `@` to `}` of each such mention, in text order
+    for at, rest in mention_reads(line, full=False) if "@{" in line else ():
+        if rest.startswith("{"):
+            with contextlib.suppress(ValueError):  # unclosed or refused: no mention, its `|` splits
+                kept.append((at, at + 1 + len(free_label(rest)[0])))
+    ats = [at for at, _ in kept]
+    pipes = [
+        k
+        for k, ch in enumerate(line)
+        if ch == "|"
+        and not _escaped(line, k)
+        and not ((n := bisect.bisect(ats, k) - 1) >= 0 and k < kept[n][1])
+    ]
+    if not pipes:
+        return None
+    lo, hi = len(line) - len(line.lstrip(" \t")), len(line.rstrip(" \t"))
+    if pipes[0] == lo:
+        lo = pipes.pop(0) + 1
+    if pipes and pipes[-1] == hi - 1:
+        hi = pipes.pop()
+    spans = []
+    for start, end in zip([lo, *(p + 1 for p in pipes)], [*pipes, hi], strict=True):
+        cell = line[start:end]
+        spans.append((start + len(cell) - len(cell.lstrip(" \t")), start + len(cell.rstrip(" \t"))))
+    return spans, kept
+
+
+def _table(
+    lines: list[str], starts: list[int], i: int, fence_end: dict[int, int], on_text: OnText
+) -> tuple[str, int] | None:
+    """The GFM table whose header row is `lines[i]` → (its HTML, the line after it); None when `lines[i]`
+    opens none. A row's leading marker and a first cell at its line's start read as a text line's
+    (`_literal` and `lead`: `\\- a | b` is `- a`, `\\\\- a | b` is `\\- a`). ValueError for a body row with
+    more cells than the header, rows numbered from 1 below the delimiter row, and for a row whose kept
+    `@{Who|label}` its own cell does not read as a mention."""
+    if i + 1 >= len(lines) or not all(_ROW_START_RE.match(lines[n]) for n in (i, i + 1)):
+        return None
+    head, rule = _literal(lines[i]), lines[i + 1]
+    if _quoted(lines[i]) or _list_item(rule)[0] or not _DELIMITER_RE.fullmatch(rule):
+        return None
+    rule_cells, header = _cells(rule), _cells(head)
+    if rule_cells is None or header is None or len(header[0]) != len(rule_cells[0]):
+        return None
+    dashes = [rule[s:e].strip(" \t") for s, e in rule_cells[0]]
+    if not all(map(_DELIMITER_CELL_RE.fullmatch, dashes)):
+        return None
+    aligns = [_ALIGN.get((d.startswith(":"), d.endswith(":")), "") for d in dashes]
+
+    def row(n: int, line: str, cells: tuple[list[tuple[int, int]], list[tuple[int, int]]], tag: str) -> str:
+        # `_literal` may drop the `\` before the leading marker: it shifts every cell.
+        base = starts[n] + len(lines[n]) - len(line)
+        spans, kept = cells
+        tds: list[str] = []
+        for k, ((s, e), align) in enumerate(zip(spans, aligns, strict=False), 1):
+            # A first cell at the line's start reads from there, its indent too (`lead`, the quote rule).
+            lead = s == _indent(line)
+            lo, after = 0 if lead else s, line[e : e + 1]
+            # Markup crossing a `|` (`` `a|b` ``, `_a | b_`) reads a cell otherwise than its line: a mention
+            # kept whole for the line would go out as text or code, unnoticed.
+            if mine := [(at, end) for at, end in kept if s <= at < e]:
+                reads = {lo + at for at in _cell_ats(line[lo:e], after, lead)}
+                for at, end in mine:
+                    if at not in reads:
+                        where = f"table row {n - i - 1}" if n > i else "table header"
+                        raise ValueError(
+                            f"{where}, cell {k}: {line[at:end]} is not read as a mention (markup crossing"
+                            " a |): escape that | as \\| or close the markup inside the cell"
+                        )
+            cell = _inline(line[lo:e], on_text, lead=lead, after=after, base=base + lo, cell=True)
+            tds.append(f"<{tag}{align}>{cell.lstrip(' \t') if lead else cell}</{tag}>")
+        tds += (f"<{tag}{align}></{tag}>" for align in aligns[len(spans) :])
+        return f"<tr>{''.join(tds)}</tr>"
+
+    out = [f"<table><thead>{row(i, head, header, 'th')}</thead>"]
+    n = i + 2
+    # A fenced block, a list item or a quote ends the table, as a line without `|` does.
+    while (
+        n < len(lines)
+        and n not in fence_end
+        and not _list_item(lines[n])[0]
+        and not _quoted(lines[n])
+        and (cells := _cells(lit := _literal(lines[n]))) is not None
+    ):
+        if len(cells[0]) > len(aligns):
+            raise ValueError(f"table row {n - i - 1} has more cells than its header")
+        out.append(("<tbody>" if n == i + 2 else "") + row(n, lit, cells, "td"))
+        n += 1
+    out.append("</tbody></table>" if n > i + 2 else "</table>")
+    return "".join(out), n
+
+
+def _cell_ats(cell: str, after: str, lead: bool) -> list[int]:
+    """mention_ats of `cell` as `_table` reads it."""
+    runs: list[tuple[str, int]] = []
+
+    def collect(seg: str, at: int) -> str:
+        runs.append((seg, at))
+        return ""
+
+    _inline(cell, collect, lead=lead, after=after, cell=True)
+    return [at for at, _ in _reads(runs)]
+
+
 def _blocks(text: str, on_text: OnText) -> str:
-    """Full mode: fenced code, `> ` quotes, `- `/`* `/`1. ` lists nested by indent; other lines inline,
-    joined by <br>."""
+    """Full mode: fenced code, `> ` quotes, `- `/`* `/`1. ` lists nested by indent, GFM tables; other lines
+    inline, joined by <br>."""
     lines = text.split("\n")
     starts = list(itertools.accumulate((len(line) + 1 for line in lines[:-1]), initial=0))
     fences = [n for n, line in enumerate(lines) if line.startswith("```")]
@@ -337,8 +475,12 @@ def _blocks(text: str, on_text: OnText) -> str:
             out.extend(f"</li></{tag}>" for _, tag in reversed(levels))
             after_text = False
             continue
+        if (table := _table(lines, starts, i, fence_end, on_text)) is not None:
+            out.append(table[0])
+            i, after_text = table[1], False
+            continue
         end = i
-        while i >= plain_to and end < len(lines) and (lines[end].startswith("> ") or lines[end] == ">"):
+        while i >= plain_to and end < len(lines) and _quoted(lines[end]):
             end += 1
         # `>` or `> ` alone is what was typed, not an empty quote; such a run is not scanned again (linear).
         plain_to = max(plain_to, end)
@@ -760,8 +902,13 @@ def mention_reads(text: str, full: bool = True) -> list[tuple[int, str]]:
     """Each `@` resolve_mentions reads in `text` (`text[at] == "@"`), in text order, with the text after it
     as it reads it: its segment's, at most _FREE_LEN + 1 characters. As it does, a valid `@{…}` is read
     whole: an `@` inside is its Who's. Roster-free: an `@` inside a roster name holding " @" is listed."""
+    return _reads(_segments(text, full))
+
+
+def _reads(segments: list[tuple[str, int]]) -> list[tuple[int, str]]:
+    """mention_reads on the plain runs `on_text` got, each with where it starts."""
     found: list[tuple[int, str]] = []
-    for seg, start in _segments(text, full):
+    for seg, start in segments:
         at = 0
         while (at := _next_at(seg, at)) >= 0:
             if _opens(rest := seg[at : at + _FREE_LEN + 1]):
@@ -791,6 +938,7 @@ def render_outgoing(
     """MCP and CLI text → (HTML, properties) as the chat page's composer renders it, each `@Name` resolved
     on `members()` (spec 029). `members` and `me` are only called for a text holding an `@Name`, Notes
     to self has nobody; `members()` None is an unavailable roster. ValueError for every refusal."""
+    text = text.replace("\r\n", "\n")  # an agent's CRLF; the page sends none
     mentions: list[dict[str, Any]] = []
     if holds_mention(text):
         roster = [] if thread_id == NOTES_THREAD else members()

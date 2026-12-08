@@ -108,8 +108,8 @@ returning the stored cards past that. `react` adds your reaction to a message, o
 write to Teams as you; with `send_at` (ISO 8601 with an offset, 5 seconds to 125 days ahead)
 `send_message` schedules instead, and `list_scheduled`, `update_scheduled` and `cancel_scheduled`
 manage what Teams is holding (`docs/scheduled-send-wire.md`). Their text, like `miniteams send`'s and `miniteams update`'s
-without `--html`, is rendered as the chat page's composer does (spec 029): markdown, built-in
-`:shortcode:` emojis, bare URLs as links. `@Ann Lee`, `@ann` or `@lee` (a member's full, first or last
+without `--html`, is rendered as the chat page's composer does (spec 029): markdown (GFM tables included,
+spec 046), built-in `:shortcode:` emojis, bare URLs as links. `@Ann Lee`, `@ann` or `@lee` (a member's full, first or last
 name, or up to its first four words, `@Mary Jane` for Mary Jane Watts, where no full, first or last
 name reads as far; case and accents ignored, longest first) mentions that member, shown as the roster spells that form
 (`Ann Lee`, `Ann`, `Lee`); `@{Who|label}` mentions the member Who names (any of those forms, so the full
@@ -402,7 +402,7 @@ A chat's own view, `/chat/<thread>`: history, live updates, composer. Settings a
   `roster unavailable`. A brace with no kept label resolves on
   the chat's members.
   Messages are limited to 28 KB and 50 mentions.
-  - A backslash keeps markup literal: `\*` `\_` `\~` `` \` `` `\[` `\@`, and on the chat page a line starting `\- ` `\* `
+  - A backslash keeps markup literal: `\*` `\_` `\~` `` \` `` `\[` `\@` `\|`, and on the chat page a line starting `\- ` `\* `
     `\1. `, after any leading spaces or tabs, or `\> ` (or a line that is only `\>`) at its very start; `\\` is one
     backslash before another backslash or one of those, or (chat page) before a line-start marker; any other
     backslash stays as typed (`\\srv\share`), and backslashes inside `code`, link labels and URLs stay as typed.
@@ -437,6 +437,13 @@ A chat's own view, `/chat/<thread>`: history, live updates, composer. Settings a
     streams them to the local server, which spools them to unnamed temp files under `~/.cache/miniteams/uploads/`.
   - Widget: inline formatting.
   - Chat page: bold, italic, strike, code, lists, quotes through a toolbar or Ctrl+B / Ctrl+I, plus a preview of the message as posted.
+  - Chat page, MCP and CLI: a GFM table (spec 046), a header row, a delimiter row (`---`, `:--` left, `:-:` centre,
+    `--:` right) and body rows, leading and trailing pipes optional, posts as a Teams table; cells hold inline
+    markdown and mentions (a `@{Who|label}` read whole: its `|` splits no cell), `\|` is a pipe in a cell (in code
+    and links too). A body row with more cells than the header refuses the send ("table row N has more cells than
+    its header"), a shorter one gets empty cells. A row whose markup crosses a `|` around a mention
+    (`` `a|b` @{Ann|x} `c` ``) refuses it too: escape that `|` as `\|`. A blank line, a line without `|` (outside a
+    mention), a list item, a quote or a code block ends it; tables inside lists or quotes stay text.
   - Chat page: a `- ` or `1. ` line indented further than the list item above it nests under that item (spec 040).
     Enter on a list item opens the next one (same indent, next number), the text after the caret moving into it;
     with the caret in the marker or indent it opens an empty item above; on an empty item it goes up a level or
@@ -469,7 +476,8 @@ A chat's own view, `/chat/<thread>`: history, live updates, composer. Settings a
   images under it, each removable (✕ / ×), none addable. Enter saves the message composed as a send, only
   outside a list (there Enter and Shift+Enter work as in the composer), Shift+Enter breaks the line, Escape
   cancels; Enter with nothing changed closes it without an edit (Teams would mark it edited).
-  A message miniteams cannot write back (table, heading, text after a sublist,
+  A message miniteams cannot write back (a table other than the GFM shape miniteams sends, which reopens as
+  GFM lines, heading, text after a sublist,
   a list directly in a list, nested about 16 levels deep (less with formatting in the deepest item),
   underline, card, image inside the text, tag mention…)
   opens no editor: it says why, with Open in Teams.

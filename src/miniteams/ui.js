@@ -965,7 +965,7 @@
     // line as a text line: a `\` before a leading marker drops (`_literal`), and so does one of a leading `\\` that
     // only a line start collapses (`_escape_len`'s lead rule); item text has neither.
     const MARKER = /^(?:[-*] |[0-9]{1,9}\. )/;
-    const ESC = "\\*_~`[@";  // compose.ESCAPABLE
+    const ESC = "\\*_~`[@|";  // compose.ESCAPABLE
     const escapable = (ch) => !!ch && ESC.includes(ch);
     const slashes = (text) => /^\\*/.exec(text)[0].length;
     // Whether `count` backslashes before `rest` show one fewer on a break line than in item text (`inItem`: counted

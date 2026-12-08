@@ -30,6 +30,8 @@ _DROP_CONTENT = frozenset({"script", "style", "iframe"})
 _BLOCKS = _KEPT - frozenset("a b strong i em u s del code span img".split())
 _HTML_MAX = 128 * 1024  # chars, well past a real Teams message body
 _IMG_ATTRS = ("alt", "title")
+# The only cell style kept, re-written from this set: Teams' and compose's column alignment (spec 046).
+_CELL_ALIGNS = frozenset(f"text-align:{side}" for side in ("left", "center", "right"))
 STEM_RE = re.compile(r"[\w-][\w.-]*")  # no glob characters, no leading dot
 _NOT_ARCHIVED = "[image not archived]"
 # Where Teams keeps message objects (regional asm hosts included); attachments' cookie list is narrower.
@@ -193,6 +195,9 @@ class _Sanitizer(HTMLParser):
                 cls = "mention mention-me" if mri and mri == self.me else "mention"
                 extra = _attr("class", cls) + (_attr("data-mri", mri) if mri else "")
                 extra += _attr("title", self.titles[mri]) if mri in self.titles else ""
+        elif tag in ("th", "td"):
+            align = "".join(a.get("style", "").split()).removesuffix(";")
+            extra = _attr("style", align) if align in _CELL_ALIGNS else ""
         elif tag == "blockquote" and itemtype.endswith("/Reply"):
             mid = a.get("itemid", "")
             # Digits only: the page reads the quoted message's time from its id (spec 021).

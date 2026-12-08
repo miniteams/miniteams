@@ -24,6 +24,7 @@ import structlog.testing
 import websockets
 from conftest import board_socket, cookie_header, wait
 from test_card_refresh import Teams, _entry, _ok
+from test_compose import TABLE_REFUSALS
 
 from miniteams import card_refresh as CR
 from miniteams import chat_verbs as CV
@@ -4506,3 +4507,37 @@ async def test_open_pages_feed_the_auto_away_count(board: W.Board, settings: Set
                 await wait(lambda: counts == [1, 2], "chat page counted")
             await wait(lambda: counts == [1, 2, 1], "chat page gone")
         await wait(lambda: counts == [1, 2, 1, 0], "no page left")
+
+
+@pytest.mark.parametrize(("text", "reason"), TABLE_REFUSALS)
+async def test_a_table_refusal_is_the_sends_reason(
+    act_board: W.Board, calls: list[tuple[Any, ...]], text: str, reason: str
+) -> None:
+    """046-AC8: a table compose refuses comes back as the send's reason, not a failure; nothing posted."""
+    ws = await _following(act_board, T)
+    with structlog.testing.capture_logs() as logs:
+        assert await _send(act_board, T, text, ws, fmt="full") == reason
+    assert [e for e in logs if e["log_level"] == "warning"] == [] and _writes(calls) == []
+
+
+@pytest.mark.parametrize("roster", [None, [{"mri": _BOB, "name": "Bob Ray"}]], ids=["no-roster", "no-ann"])
+@pytest.mark.parametrize(("text", "reason"), TABLE_REFUSALS)
+async def test_a_table_refusal_beats_the_roster_with_a_pick(
+    act_board: W.Board,
+    calls: list[tuple[Any, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+    roster: list[dict[str, Any]] | None,
+    text: str,
+    reason: str,
+) -> None:
+    """046-AC8: with a picked mention, a refused table gives its own reason, not the roster's (none, or the
+    pick not in it)."""
+
+    async def members(thread_id: str) -> list[dict[str, Any]] | None:
+        return roster
+
+    monkeypatch.setattr(act_board.chat, "_members", members)
+    ws = await _following(act_board, T)
+    pick = {"name": "Ann Lee", "mri": ANN, "at": 0}
+    assert await _send(act_board, T, "@Ann Lee\n" + text, ws, mentions=[pick], fmt="full") == reason
+    assert _writes(calls) == []

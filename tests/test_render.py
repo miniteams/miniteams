@@ -75,6 +75,55 @@ def test_allowlisted_tags_are_kept_without_attributes(tag: str) -> None:
     assert sanitize(f'<{tag} style="x" class="y" id="z">hi</{tag}>', T) == f"<{tag}>hi</{tag}>"
 
 
+@pytest.mark.parametrize("tag", ["th", "td"])
+@pytest.mark.parametrize(
+    ("style", "kept"),
+    [
+        ("text-align:center", "text-align:center"),
+        ("text-align: right;", "text-align:right"),  # as Teams writes it
+        (" text-align :left ; ", "text-align:left"),
+        ("text-align:right;background:url(x)", ""),
+        ("text-align:expression(alert(1))", ""),
+        ("width:expression(alert(1))", ""),
+        ("text-align:right;;", ""),
+        ("TEXT-ALIGN:RIGHT", ""),
+        ("text-align:justify", ""),
+        ("", ""),
+    ],
+)
+def test_a_cell_keeps_only_a_column_alignment(tag: str, style: str, kept: str) -> None:
+    """046-AC3: a table cell's alignment shows, re-written from an allowlist; any other style is dropped."""
+    out = f'<{tag} style="{kept}">' if kept else f"<{tag}>"
+    assert sanitize(f'<{tag} style="{style}" class="y">x</{tag}>', T) == f"{out}x</{tag}>"
+
+
+@pytest.mark.parametrize("tag", ["p", "div", "span", "table", "tr", "b"])
+def test_an_alignment_style_on_any_other_tag_is_dropped(tag: str) -> None:
+    """046-AC3: only `th` and `td` keep an alignment."""
+    assert 'style="' not in sanitize(f'<{tag} style="text-align:right">x</{tag}>', T)
+
+
+def test_a_composed_table_renders_with_its_alignment() -> None:
+    """046-AC3: what compose sends shows its columns aligned in the chat."""
+    sent = compose_html("| a | b |\n| :-: | -: |\n| 1 | 2 |", [], {}, full=True)[0]
+    out = sanitize(sent, T)
+    assert out.count('style="text-align:center"') == 2 and out.count('style="text-align:right"') == 2
+
+
+def test_the_table_teams_gave_back_renders_as_a_grid() -> None:
+    """046-AC11: Teams' copy of a sent table (live capture) shows as a grid, header and alignment kept."""
+    from test_decompose import LIVE_ECHO
+
+    center, right = ' style="text-align:center"', ' style="text-align:right"'
+    assert sanitize(LIVE_ECHO, T).replace("\r\n", "") == (
+        "046 live check<br><table>"
+        f"<tr><th>Bloc</th><th{center}>Question</th><th{right}>Source</th></tr>"
+        f"<tr><td><b>Open</b> (a / b)</td><td{center}><code>x | y</code></td><td{right}>Jira</td></tr>"
+        f"<tr><td><i>Status</i></td><td{center}>ok</td><td{right}></td></tr>"
+        "</table><br>fin<br>"
+    )
+
+
 def test_th_br_hr_and_plain_blockquote() -> None:
     """011-AC6"""
     assert sanitize('a<hr class="x">b<HR/>c</hr>', T) == "a<hr>b<hr>c"

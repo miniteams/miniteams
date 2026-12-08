@@ -945,7 +945,11 @@ def _kept_unpicked(
         if not pick.get("everyone"):
             by_label.setdefault(shown_label(pick["name"]), []).append(pick)
     covered, braces = {m["at"] for m in mentions}, []
-    for at, rest in mention_reads(text):
+    try:
+        found = mention_reads(text)
+    except ValueError as exc:  # a text compose refuses (a table row too long): its reason
+        return str(exc)
+    for at, rest in found:
         if at not in covered and rest.startswith("{"):
             # A malformed one: the roster rule refuses it, with its reason.
             with contextlib.suppress(ValueError):
@@ -2034,7 +2038,12 @@ class ChatVerbs:
         one, checked on the roster. resolve_mentions then reads each `@` once, as its pick's person or from
         the roster. No roster is asked without a pick or an `@`; without one, kept picks alone still read
         their own `@`."""
-        if not picks and not holds_mention(text, full):
+        try:
+            # Read before the roster, picks or not: a refused text gets its own reason, not the roster's.
+            holds = holds_mention(text, full)
+        except ValueError as exc:  # a text compose refuses (a table row too long): its reason
+            return str(exc)
+        if not picks and not holds:
             return []
         kept = kept or [None] * len(picks)
         members = await self._members(thread_id)

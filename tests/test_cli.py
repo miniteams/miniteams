@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 import structlog.testing
+from test_compose import TABLE_REFUSALS
 
 from miniteams import cli, compose
 from miniteams.config import Settings
@@ -949,3 +950,18 @@ def test_an_escaped_free_label_is_sent_as_typed(settings: Settings, wire: dict[s
     """033-AC4 (AC3): `\\@{Ann Lee|x}` is literal: no roster call, no properties."""
     assert cli.cmd_send(settings, _send_ns(r"\@{Ann Lee|x}")) == 0
     assert wire["posts"] == [(GROUP, "@{Ann Lee|x}", True, None)] and wire["roster"] == []
+
+
+@pytest.mark.parametrize(("text", "reason"), TABLE_REFUSALS)
+def test_a_table_refusal_exits_2_with_its_reason(
+    settings: Settings, wire: dict[str, Any], edits: list[tuple[Any, ...]], text: str, reason: str
+) -> None:
+    """046-AC8: a table compose refuses is a send or update refused with its reason: exit 2, no post."""
+    with structlog.testing.capture_logs() as logs:
+        assert cli.cmd_send(settings, _send_ns(text)) == 2
+        assert cli.cmd_update(settings, _update_ns(text)) == 2
+    assert [(e["event"], e.get("reason")) for e in logs] == [
+        ("send_refused", reason),
+        ("update_refused", reason),
+    ]
+    assert wire["posts"] == [] and edits == []
