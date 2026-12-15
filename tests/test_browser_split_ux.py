@@ -1018,3 +1018,29 @@ async def test_a_held_click_elsewhere_is_not_lost_when_the_menu_closes(split: Sp
     await split.fake.settled()
     assert split.fake.of("read") == [{"read": _id(2)}, {"read": _id(8)}]  # the open's own (spec 020), then 👁
     assert await page.locator(".rowmenu").count() == 0
+
+
+# Keeps the 30 s row clock's callback as window.__tick, so a test fires it without waiting.
+_CATCH_TICK = (
+    "const _si = window.setInterval;"
+    "window.setInterval = (f, ms, ...a) => { if (ms === 30000) window.__tick = f; return _si(f, ms, ...a); };"
+)
+
+
+async def test_the_clock_tick_refreshes_row_times_without_rebuilding_the_list(split: Split) -> None:
+    """The 30 s tick rewrites each row's time in place: a rebuild per tick leaves thousands of dead
+    nodes that QtWebEngine's GC lets pile up to gigabytes."""
+    page = await split.open(init=_CATCH_TICK)
+    await until(page, "typeof window.__tick === 'function'")
+    before = await page.evaluate(
+        "() => { window.__li = document.querySelector('#rows li[data-id]');"
+        " for (const s of document.querySelectorAll('#rows .ago')) s.textContent = 'stale';"
+        " return document.querySelectorAll('#rows .ago').length; }"
+    )
+    assert before > 0
+    await page.evaluate("window.__tick()")
+    assert await page.evaluate(
+        "window.__li === document.querySelector('#rows li[data-id]') && window.__li.isConnected"
+    )
+    times = await page.locator("#rows .ago").all_inner_texts()
+    assert len(times) == before and all(re.fullmatch(r"now|\d+[mhd]", t) for t in times)
