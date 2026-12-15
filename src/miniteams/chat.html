@@ -2071,7 +2071,8 @@
       reveal = id !== thread;
       switchTo(id, false);
     });
-    setInterval(renderRows, CLOCK_TICK_MS);
+    // Text only: a full rebuild every tick leaves ~8k dead nodes that QtWebEngine's GC lets pile up to GBs.
+    setInterval(() => { for (const s of $rows.querySelectorAll(".ago")) s.textContent = ago(s.title); }, CLOCK_TICK_MS);
   };
 
   // After a drop, or frames the server dropped (`gap`): the reader scrolled up gets the page around
