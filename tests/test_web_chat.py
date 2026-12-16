@@ -2042,7 +2042,7 @@ async def test_a_split_chat_socket_subscribes_to_the_board(
             _event("NewMessage", B, id="7", composetime=_at(7), messagetype="Text", content="hi")
         )
         frame = json.loads(await asyncio.wait_for(split.recv(), 2))
-        assert set(frame) == {"rows", "page", "opener", "browser", "me", "busy", "sections"}
+        assert set(frame) == {"rows", "page", "opener", "browser", "me", "busy", "sections", "prefs"}
         assert (frame["rows"][0]["last_activity"], frame["rows"][0]["text"]) == (_at(7), "hi")
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(split.recv(), 0.3)
@@ -3856,6 +3856,7 @@ def test_the_board_takes_every_chat_verb_from_chat_verbs(board: W.Board) -> None
         "read",
         "mute",
         "unmute",
+        "pref",  # spec 047: persisted server-side board preferences
         # spec 026: chat sections
         *(f"section_{v}" for v in ("new", "rename", "order", "move", "delete", "file", "chat_move")),
         *chat,

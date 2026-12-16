@@ -107,6 +107,7 @@ async def test_without_the_bridge_the_page_is_unchanged(pages: Pages) -> None:
     assert await page.evaluate(MENU) == [
         "Theme",
         "Display",
+        "Chat list",
         "Click opens",
         "Middle click opens",
         "Chat navigation",
@@ -124,6 +125,7 @@ async def test_tray_section_shows_in_the_native_window(native: Fake) -> None:
     assert await page.evaluate(MENU) == [
         "Theme",
         "Display",
+        "Chat list",
         "Click opens",
         "Middle click opens",
         "Chat navigation",

@@ -1933,8 +1933,17 @@
     showCur();
     $filter.focus();
   };
+  let serverPrefs = { ignore_member_removed: false };
   const onBoard = (m) => {
     rows = m.rows; browser = !!m.browser; meName = m.me || ""; secs.set(m.sections);
+    if (m.prefs && typeof m.prefs === "object") {
+      const was = !!serverPrefs.ignore_member_removed;
+      serverPrefs = { ...serverPrefs, ...m.prefs };
+      if (cogOpen && !!serverPrefs.ignore_member_removed !== was) {
+        const psw = $cog.querySelector('[data-k="pref.ignore_member_removed"]');
+        if (psw) psw.checked = !!serverPrefs.ignore_member_removed;
+      }
+    }
     // The follow frame sets it too, from the same server value: a row clicked before it, or with the follow
     // failed, still reaches the desktop client.
     if ("opener" in m) opener = !!m.opener;
@@ -2213,9 +2222,23 @@
     rbox.append(el("h3", null, "Reactions"), slots, tools);
     drawFavs();
     // The list exists only in split mode.
+    const listBox = [];
+    if (split) {
+      const lbox = el("div"), llab = el("label", null, "Ignore member removed"), lsw = el("input", "switch");
+      lsw.type = "checkbox"; lsw.checked = !!serverPrefs.ignore_member_removed;
+      lsw.dataset.k = "pref.ignore_member_removed";
+      lsw.onchange = () => {
+        const next = lsw.checked;
+        if (!send({ pref: "ignore_member_removed", value: next })) { lsw.checked = !next; return; }
+        serverPrefs.ignore_member_removed = next;
+      };
+      llab.append(lsw);
+      lbox.append(el("h3", null, "Chat list"), llab, el("div", "hint", "Don't bump chats when someone is removed"));
+      listBox.push(lbox);
+    }
     const clicks = (split ? [["listclick", "Click opens"], ["listmidclick", "Middle click opens"]] : []).map(([key, title]) =>
       Object.assign(segOf(title, key === "listclick" ? HERE : TARGETS, target(key), (k) => choose(key, k)), { id: key }));
-    menu.append(themes, dbox, tbox, nav, ...clicks, rbox);
+    menu.append(themes, dbox, ...listBox, tbox, nav, ...clicks, rbox);
     $cog.append(menu);
   };
   const closeCog = (focus) => { cogOpen = false; renderCog(); if (focus) $gear.focus(); };
