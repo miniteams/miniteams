@@ -328,6 +328,34 @@ def messages_by_id(chat_dir: Path, ids: list[str]) -> dict[str, dict[str, Any]]:
     return {str(msg_id): message for msg_id, raw in rows if (message := _row_message(raw)) is not None}
 
 
+def latest_message(chat_dir: Path, *, exclude_types: frozenset[str] = frozenset()) -> dict[str, Any] | None:
+    """Newest readable message in `chat_dir/messages.db` skipping `exclude_types` and `Control/*`.
+
+    Read-only, creating no sidecars (`open_untouched`). Returns None when absent or unreadable.
+    """
+    path = chat_dir / "messages.db"
+    if not path.is_file():
+        return None
+    try:
+        db = open_untouched(path)
+    except OSError, sqlite3.Error:
+        return None
+    try:
+        for (raw,) in db.execute("SELECT raw FROM messages ORDER BY composetime DESC, id DESC"):
+            message = _row_message(raw)
+            if message is None:
+                continue
+            msgtype = str(message.get("messagetype") or "")
+            if msgtype.startswith("Control/") or msgtype in exclude_types:
+                continue
+            return message
+    except sqlite3.Error:
+        return None
+    finally:
+        db.close()
+    return None
+
+
 def _saved_files(db: sqlite3.Connection, urls: list[str]) -> dict[str, str]:
     """{url: media file name} of the `urls` a download recorded."""
     marks = ",".join("?" * len(urls))

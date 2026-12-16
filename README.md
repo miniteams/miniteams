@@ -234,7 +234,7 @@ whatever lands on it (listed under **Muted** until ⋯ → 🔔 Unmute; mentions
 accepts the change; a refused one leaves it as it was. On its first start the widget pushes the chats of an older
 local `muted.json` to Teams once, then renames the file `muted.json.migrated` (a chat Teams refuses is skipped; a token, network or Teams-side failure keeps the file for the next start). `✎` (or `r` on the row selected with the arrow keys, `Tab` from the filter) opens
 a reply box under the row: Enter sends it to the chat as you and keeps the box open, Shift+Enter adds a line,
-Escape closes it and keeps the draft; a failed send stays in its queue line with why (sending: see *Composer*). The ⚙ menu picks the theme (system by default), hides avatars for a denser list, and sets
+Escape closes it and keeps the draft; a failed send stays in its queue line with why (sending: see *Composer*). The ⚙ menu picks the theme (system by default), hides avatars for a denser list, toggles **Ignore member removed** (state in `~/.config/miniteams/prefs.json`; keeps `ThreadActivity/DeleteMember` events from bumping chats, replacing previews, or marking them unread, both live and at startup), and sets
 **Click opens**, **Middle click opens** and **Chat navigation** (see *Chat page*). The
 Teams session expired (refresh token dead): `web` logs `auth_expired` and waits, and pages show "Teams sign-in
 expired: run `miniteams login`"; run `miniteams login` in another terminal and it reconnects within seconds (it

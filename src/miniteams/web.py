@@ -51,7 +51,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 from websockets.typing import Origin
 
-from .archive_store import read_chats
+from .archive_store import latest_message, read_chats
 from .auth import token_source
 from .card_refresh import CardRefresher, CardStore
 from .chat_verbs import (
@@ -121,8 +121,12 @@ _TYPING_TTL = 10.0  # seconds; Teams does not always send ClearTyping
 _SCRIPT_RE = re.compile(r"<script>(.*?)</script>", re.DOTALL)
 # Thread activity that changes the label (topic, member count): drop the cached thread info.
 # Someone reading a chat is not activity: bumping the row on it would defeat "seen".
+_DELETE_MEMBER = "ThreadActivity/DeleteMember"
 _SILENT_TYPES = {RECEIPT_EVENT}
-_RELABEL_TYPES = {"ThreadActivity/TopicUpdate", "ThreadActivity/AddMember", "ThreadActivity/DeleteMember"}
+_FALLBACK_EXCLUDE = frozenset({_DELETE_MEMBER, RECEIPT_EVENT})
+_RELABEL_TYPES = {"ThreadActivity/TopicUpdate", "ThreadActivity/AddMember", _DELETE_MEMBER}
+_ACTIVITY_KEYS = ("last_activity", "last_id", "sender", "text")
+_PREF_DEFAULTS: dict[str, bool] = {"ignore_member_removed": False}
 MAX_FRAME = MAX_IMAGE_BYTES + (1 << 20)  # one pasted image per binary frame, plus room for a long JSON verb
 _BIND_ATTEMPTS = 3  # redraws when a first run's drawn port turns out taken
 _CLOSE_GRACE = 12.0  # seconds pages get to close at exit: above websockets' close_timeout (10)
@@ -277,6 +281,8 @@ def seed_from_archive(data_dir: Path, me: str = "") -> dict[str, dict[str, Any]]
                 "muted": is_muted(conv.get("properties")),
                 "last_activity": last_activity(conv),
                 "last_id": str(last.get("id") or ""),
+                "last_type": str(last.get("messagetype") or ""),
+                "dir": str(chat.get("dir") or ""),
             }
     except (OSError, sqlite3.Error) as exc:
         event = "archive_index_absent" if isinstance(exc, FileNotFoundError) else "archive_index_unusable"
@@ -373,6 +379,81 @@ def seeded_rows(seed: dict[str, dict[str, Any]], limit: int) -> dict[str, dict[s
     }
 
 
+def _activity_snap(row: dict[str, Any]) -> dict[str, str]:
+    return {key: str(row.get(key) or "") for key in _ACTIVITY_KEYS}
+
+
+def _apply_activity(row: dict[str, Any], snap: dict[str, str]) -> None:
+    row.update(snap)
+    row["unread"] = is_unread(row["last_id"], str(row.get("read_id") or ""))
+
+
+def _latest_eligible(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Newest board-eligible message in chronological `messages`, skipping removals, receipts and Control."""
+    for message in reversed(messages):
+        msgtype = str(message.get("messagetype") or "")
+        if not msgtype.startswith("Control/") and msgtype not in _FALLBACK_EXCLUDE:
+            return message
+    return None
+
+
+async def _message_snap(message: dict[str, Any], directory: Directory | None, me: str = "") -> dict[str, str]:
+    msgtype = str(message.get("messagetype") or "")
+    when = str(message.get("composetime") or message.get("originalarrivaltime") or "")
+    if is_activity(msgtype):
+        sender = ""
+    elif directory is not None:
+        sender = await sender_of(message, directory)
+    else:
+        if me and is_me(str(message.get("from") or ""), me):
+            sender = _YOU
+        else:
+            sender = str(message.get("imdisplayname") or "")
+    props = message.get("properties") or {}
+    text = "🗑 deleted" if is_deleted(props) else snippet(msgtype, str(message.get("content") or ""), props)
+    return {
+        "last_activity": when,
+        "last_id": str(message.get("id") or ""),
+        "sender": sender,
+        "text": text,
+    }
+
+
+def _safe_seeded_dir(data_dir: Path, seeded_dir: str) -> Path | None:
+    if not seeded_dir or "/" in seeded_dir or "\\" in seeded_dir or seeded_dir in (".", ".."):
+        return None
+    return data_dir / seeded_dir
+
+
+async def _resolve_delete_member(
+    thread_id: str,
+    directory: Directory | None,
+    *,
+    recent: list[dict[str, Any]] | None = None,
+    recent_fetched: bool = False,
+    data_dir: Path | None = None,
+    seeded_dir: str = "",
+    me: str = "",
+) -> dict[str, str] | None:
+    """Fallback activity snapshot for a chat headed by `ThreadActivity/DeleteMember`, else None."""
+    msg = _latest_eligible(recent) if recent else None
+    if msg is None and data_dir is not None:
+        chat_dir = _safe_seeded_dir(data_dir, seeded_dir)
+        if chat_dir is None:
+            with contextlib.suppress(ArchiveUnavailable):
+                chat_dir = await io("dir", archive_dir, data_dir, thread_id)
+        if chat_dir is not None:
+            with contextlib.suppress(ArchiveUnavailable):
+                msg = await io("history", latest_message, chat_dir, exclude_types=_FALLBACK_EXCLUDE)
+    if msg is None and not recent_fetched and directory is not None:
+        fetched = await _recent(thread_id, directory)
+        msg = _latest_eligible(fetched)
+    if msg is None:
+        return None
+    snap = await _message_snap(msg, directory, me)
+    return snap if snap["last_activity"] else None
+
+
 async def bootstrap(
     pages: Iterable[list[dict[str, Any]]],
     directory: Directory,
@@ -381,6 +462,11 @@ async def bootstrap(
     seen: dict[str, str] | None = None,
     seed: dict[str, dict[str, Any]] | None = None,
     rank_offset: int = 0,
+    *,
+    ignore_member_removed: bool = False,
+    data_dir: Path | None = None,
+    delete_member_raw: dict[str, dict[str, str]] | None = None,
+    delete_member_fallback: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """In-scope conversations from the newest-first listing, capped at `limit` (0 = walk all).
 
@@ -423,7 +509,8 @@ async def bootstrap(
             # Mentions need history, and history is the expensive part: scan the head of the list
             # only — an older chat surfaces its mention when it next moves.
             scan = bool(me) and rank < _MENTION_SCAN
-            recent = await _recent(row["id"], directory) if (stub or scan or not row["last_id"]) else []
+            need_recent = stub or scan or not row["last_id"]
+            recent = await _recent(row["id"], directory) if need_recent else []
             if stub:
                 await _resolve_stub(row, recent, directory)
             if not row["last_id"] and recent:
@@ -433,6 +520,24 @@ async def bootstrap(
                 row["last_id"] = str(recent[-1].get("id") or "")
             if scan:
                 await _scan_mentions(row, recent, directory, me)
+            last_type = str((conv.get("lastMessage") or {}).get("messagetype") or "")
+            if last_type == _DELETE_MEMBER:
+                if delete_member_raw is not None:
+                    delete_member_raw[row["id"]] = _activity_snap(row)
+                if ignore_member_removed:
+                    fallback = await _resolve_delete_member(
+                        row["id"],
+                        directory,
+                        recent=recent,
+                        recent_fetched=need_recent,
+                        data_dir=data_dir,
+                        seeded_dir=str(seeded.get("dir") or ""),
+                        me=me,
+                    )
+                    if fallback is not None:
+                        if delete_member_fallback is not None:
+                            delete_member_fallback[row["id"]] = fallback
+                        _apply_activity(row, fallback)
             return row
 
     rows = await asyncio.gather(*(build(conv, rank) for rank, conv in enumerate(picked, rank_offset)))
@@ -656,6 +761,7 @@ class Board:
         seen_path: Path | None = None,
         muted_path: Path | None = None,
         sections_path: Path | None = None,
+        prefs_path: Path | None = None,
         opener: list[str] | None = None,
         open_scheme: str = "msteams",
         browser: list[str] | None = None,
@@ -674,6 +780,12 @@ class Board:
         self.typing_ttl = typing_ttl
         self.seen_path = seen_path
         self.muted_path = muted_path
+        self.prefs_path = prefs_path
+        self.prefs: dict[str, bool] = _load_prefs(prefs_path)
+        self._pref_lock = asyncio.Lock()
+        self._delete_member_raw: dict[str, dict[str, str]] = {}
+        self._delete_member_fallback: dict[str, dict[str, str]] = {}
+        self._seeded_delete_member: set[str] = set()
         self.opener = opener  # argv for the deep link (Teams app clicks, Open in Teams); None = Teams web
         self.open_scheme = open_scheme
         self.browser = browser  # argv for a list row's Teams web links and chat pages; None = own browser
@@ -684,7 +796,8 @@ class Board:
         self.clients: set[ServerConnection] = set()
         self.pages: set[ServerConnection] = set()  # every socket, board or chat: all show the Teams link
         self.link: LinkState = "down"  # the stream's Teams session (spec 036)
-        self.busy = busy  # the page shows a spinner until the background fill says otherwise
+        self._fill_busy = busy  # the page shows a spinner until the background fill says otherwise
+        self._pref_busy = False
         self.seed = seed or {}
         self.data_dir = data_dir
         self._seed_read = time.monotonic()
@@ -722,6 +835,7 @@ class Board:
             "read": self._on_read,
             "mute": self._on_mute,
             "unmute": self._on_unmute,
+            "pref": self._on_pref,
             **self._section_handlers(),
         }
         board_last: dict[str, Handler] = {
@@ -739,6 +853,7 @@ class Board:
             "board": lambda value: value is True,
             "authors": lambda value: isinstance(value, list),
             "setpresence": lambda value: True,  # a bad value gets a refusal, not silence
+            "pref": lambda value: True,  # unknown key or bad value gets a refusal, not silence
         }
         self._accepts |= dict.fromkeys(ANY_VALUE, lambda value: True)
         self._seen: dict[str, str] = _load_seen(seen_path)
@@ -748,6 +863,9 @@ class Board:
             row["seen_at"] = self._seen.get(row["id"])
             row.setdefault("muted", False)
             row.setdefault("mention", None)
+            if self.seed.get(row["id"], {}).get("last_type") == _DELETE_MEMBER:
+                self._seeded_delete_member.add(row["id"])
+                self._delete_member_raw[row["id"]] = _activity_snap(row)
 
     async def archived_label(self, thread_id: str) -> str:
         """The name the archive has for a chat, re-reading the index when it has moved on.
@@ -775,28 +893,59 @@ class Board:
     def _seeded_label(self, thread_id: str) -> str:
         return str(self.seed.get(thread_id, {}).get("label") or "")
 
+    @property
+    def busy(self) -> bool:
+        return self._fill_busy or self._pref_busy
+
     def set_busy(self, busy: bool) -> None:
-        self.busy = busy
+        self._fill_busy = busy
         self.broadcast()
 
-    def replace(self, rows: dict[str, dict[str, Any]], busy: bool = False) -> None:
+    def replace(
+        self,
+        rows: dict[str, dict[str, Any]],
+        busy: bool = False,
+        *,
+        delete_member_raw: dict[str, dict[str, str]] | None = None,
+        delete_member_fallback: dict[str, dict[str, str]] | None = None,
+    ) -> None:
         """Swap the table for the freshly bootstrapped one, keeping what only the live page knows.
 
         A message landing during the fill created or moved a row: its `typing` and anything newer
         than what the fill saw must survive, or the page would visibly go backwards.
         """
+        dm_raw = delete_member_raw or {}
+        dm_fb = delete_member_fallback or {}
+        ignore = self.prefs["ignore_member_removed"]
         for thread_id, row in rows.items():
             # A ConversationUpdate during the fill is newer than the listing's snapshot.
             row["muted"] = self._live_mute.get(thread_id, bool(row.get("muted")))
             live = self.rows.get(thread_id)
-            if live and str(live.get("last_activity") or "") > str(row.get("last_activity") or ""):
+            if (
+                live
+                and thread_id not in self._seeded_delete_member
+                and str(live.get("last_activity") or "") > str(row.get("last_activity") or "")
+            ):
                 live["muted"] = row["muted"]  # a new message carries no mute: the snapshot's stands
                 continue  # the stream already knows better than the listing did
+            self._seeded_delete_member.discard(thread_id)
             row["typing"] = live["typing"] if live else []
             row["seen_at"] = self._seen.get(thread_id)
             row.setdefault("mention", None)
+            if thread_id in dm_raw:
+                self._delete_member_raw[thread_id] = dm_raw[thread_id]
+                if thread_id in dm_fb:
+                    self._delete_member_fallback[thread_id] = dm_fb[thread_id]
+                # Reconcile if `ignore_member_removed` toggled while this chunk was bootstrapping.
+                if ignore and thread_id in self._delete_member_fallback:
+                    _apply_activity(row, self._delete_member_fallback[thread_id])
+                elif not ignore:
+                    _apply_activity(row, dm_raw[thread_id])
+            else:
+                self._delete_member_raw.pop(thread_id, None)
+                self._delete_member_fallback.pop(thread_id, None)
             self.rows[thread_id] = row
-        self.busy = busy
+        self._fill_busy = busy
         self.broadcast()
 
     def prune(self, keep: set[str], newer_than: str) -> int:
@@ -813,6 +962,9 @@ class Board:
         ]
         for thread_id in gone:
             del self.rows[thread_id]
+            self._delete_member_raw.pop(thread_id, None)
+            self._delete_member_fallback.pop(thread_id, None)
+            self._seeded_delete_member.discard(thread_id)
         return len(gone)
 
     # --- seen marker (page verb) ---
@@ -1196,8 +1348,38 @@ class Board:
                 row["mention"] = None
         self.broadcast()
 
+    async def _relabel(self, thread_id: str, row: dict[str, Any], msgtype: str) -> bool:
+        """Refresh `row['label']` when a relabel event landed or the label is still a bare id."""
+        if self.directory is None or not (msgtype in _RELABEL_TYPES or row["label"] == thread_id):
+            return False
+        before = row["label"]
+        if msgtype in _RELABEL_TYPES:
+            self.directory.forget(thread_id)
+        fresh = await self.directory.label(thread_id)
+        if fresh != thread_id:  # lookup failed (removed from the chat, 429): keep the old name
+            row["label"] = fresh
+        elif row["label"] == thread_id:
+            # The seed only: an index re-read may wait on a hung mount, the stream must not.
+            row["label"] = self._seeded_label(thread_id) or thread_id
+        return bool(row["label"] != before)
+
     async def _new_message(self, thread_id: str, resource: dict[str, Any], msgtype: str) -> None:
         row = self.rows.get(thread_id)
+        if msgtype == _DELETE_MEMBER and self.prefs["ignore_member_removed"]:
+            if row is None:
+                return
+            if thread_id not in self._delete_member_fallback and thread_id not in self._delete_member_raw:
+                self._delete_member_fallback[thread_id] = _activity_snap(row)
+            when = str(resource.get("composetime") or resource.get("originalarrivaltime") or "")
+            self._delete_member_raw[thread_id] = {
+                "last_activity": when,
+                "last_id": str(resource.get("id") or ""),
+                "sender": "",
+                "text": snippet(msgtype, str(resource.get("content") or ""), resource.get("properties")),
+            }
+            if await self._relabel(thread_id, row, msgtype):
+                self.broadcast()
+            return
         if row is None:
             label = await self.directory.label(thread_id) if self.directory else thread_id
             row = self.rows[thread_id] = {
@@ -1211,17 +1393,16 @@ class Board:
                 # Not on the board: a live change beats the archive's mute.
                 "muted": self._live_mute.get(thread_id, bool(self.seed.get(thread_id, {}).get("muted"))),
             }
+        if msgtype == _DELETE_MEMBER:
+            if thread_id not in self._delete_member_raw and row.get("last_activity"):
+                self._delete_member_fallback[thread_id] = _activity_snap(row)
+        else:
+            self._delete_member_raw.pop(thread_id, None)
+            self._delete_member_fallback.pop(thread_id, None)
+        self._seeded_delete_member.discard(thread_id)
         sender = "" if is_activity(msgtype) else await sender_of(resource, self.directory)
         # A bare-id label is a failed lookup: retry it (Directory spaces transient retries 60s apart).
-        if self.directory is not None and (msgtype in _RELABEL_TYPES or row["label"] == thread_id):
-            if msgtype in _RELABEL_TYPES:
-                self.directory.forget(thread_id)
-            fresh = await self.directory.label(thread_id)
-            if fresh != thread_id:  # lookup failed (removed from the chat, 429): keep the old name
-                row["label"] = fresh
-            elif row["label"] == thread_id:
-                # The seed only: an index re-read may wait on a hung mount, the stream must not.
-                row["label"] = self._seeded_label(thread_id) or thread_id
+        await self._relabel(thread_id, row, msgtype)
         last_id = str(resource.get("id") or "")
         row.update(
             last_activity=str(resource.get("composetime") or resource.get("originalarrivaltime") or ""),
@@ -1232,6 +1413,8 @@ class Board:
             sender=sender,
             text=snippet(msgtype, str(resource.get("content") or ""), resource.get("properties")),
         )
+        if msgtype == _DELETE_MEMBER:
+            self._delete_member_raw[thread_id] = _activity_snap(row)
         await self._note_mention(row, resource)
         if not is_activity(msgtype):  # their message is the end of their typing
             self._typing_stop(thread_id, _from(resource), self._relay_queued)
@@ -1261,6 +1444,9 @@ class Board:
             row["text"] = (
                 "🗑 deleted" if deleted else snippet(msgtype, str(resource.get("content") or ""), props)
             )
+            fb = self._delete_member_fallback.get(thread_id)
+            if fb is not None and fb.get("last_id") == msg_id:
+                fb["text"] = row["text"]
             changed = True
         if changed:
             self.broadcast()
@@ -1375,6 +1561,7 @@ class Board:
                 "me": self.me_name,
                 "busy": self.busy,
                 "sections": self.sections.items,
+                "prefs": dict(self.prefs),
             },
             ensure_ascii=False,
         )
@@ -1533,6 +1720,79 @@ class Board:
     async def _on_unmute(self, ws: ServerConnection, verb: dict[str, Any]) -> None:
         await self.set_muted(verb["unmute"], False)
 
+    async def _on_pref(self, ws: ServerConnection, verb: dict[str, Any]) -> None:
+        result = await self.set_pref(verb["pref"], verb.get("value"))
+        await reply(ws, result)
+
+    async def set_pref(self, key: Any, value: Any) -> dict[str, Any]:
+        """Set a persisted server-side board preference, apply it to the board and broadcast."""
+        if not isinstance(key, str) or key not in _PREF_DEFAULTS:
+            return {"pref": key, "ok": False, "error": "unknown preference"}
+        if not isinstance(value, bool):
+            return {"pref": key, "ok": False, "error": "expected boolean value"}
+        async with self._pref_lock:
+            before = dict(self.prefs)
+            candidate = {**self.prefs, key: value}
+            if candidate != before:
+                _save_prefs(self.prefs_path, candidate)
+                self.prefs = candidate
+            if key == "ignore_member_removed":
+                await self._apply_ignore_member_removed(value)
+        return {"pref": key, "value": value, "ok": True}
+
+    async def _apply_ignore_member_removed(self, enabled: bool) -> None:
+        if not enabled:
+            for tid, raw in self._delete_member_raw.items():
+                if (row := self.rows.get(tid)) is not None:
+                    _apply_activity(row, raw)
+            self.broadcast()
+            return
+        unresolved: list[str] = []
+        for tid in list(self._delete_member_raw):
+            if (row := self.rows.get(tid)) is None:
+                continue
+            if (fb := self._delete_member_fallback.get(tid)) is not None:
+                _apply_activity(row, fb)
+                self._seeded_delete_member.discard(tid)
+            else:
+                unresolved.append(tid)
+        if not unresolved:
+            self.broadcast()
+            return
+        self._pref_busy = True
+        self.broadcast()
+        gate = asyncio.Semaphore(_LABEL_CONCURRENCY)
+
+        async def resolve_one(tid: str) -> tuple[str, dict[str, str] | None]:
+            async with gate:
+                seeded_dir = str(self.seed.get(tid, {}).get("dir") or "")
+                snap = await _resolve_delete_member(
+                    tid,
+                    self.directory,
+                    data_dir=self.data_dir,
+                    seeded_dir=seeded_dir,
+                    me=self.me,
+                )
+                return tid, snap
+
+        try:
+            results = await asyncio.gather(*(resolve_one(tid) for tid in unresolved))
+            if self.prefs["ignore_member_removed"]:
+                for tid, snap in results:
+                    if (
+                        snap is None
+                        or tid not in self._delete_member_raw
+                        or tid in self._delete_member_fallback
+                    ):
+                        continue
+                    self._delete_member_fallback[tid] = snap
+                    if (row := self.rows.get(tid)) is not None:
+                        _apply_activity(row, snap)
+                        self._seeded_delete_member.discard(tid)
+        finally:
+            self._pref_busy = False
+            self.broadcast()
+
     def _section_handlers(self) -> dict[str, Handler]:
         """Spec 026 verbs: each names its section (or chat) in its key; a change is saved and broadcast."""
         s = self.sections
@@ -1659,6 +1919,31 @@ def _load_seen(path: Path | None) -> dict[str, str]:
     except OSError, ValueError:
         return {}
     return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def _load_prefs(path: Path | None) -> dict[str, bool]:
+    prefs = dict(_PREF_DEFAULTS)
+    if path is None:
+        return prefs
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return prefs
+    except (OSError, ValueError) as exc:
+        log.warning("prefs_unreadable", path=str(path), error=str(exc))
+        return prefs
+    if not isinstance(data, dict):
+        log.warning("prefs_unreadable", path=str(path), error="expected JSON object")
+        return prefs
+    for key in _PREF_DEFAULTS:
+        if isinstance(data.get(key), bool):
+            prefs[key] = data[key]
+    return prefs
+
+
+def _save_prefs(path: Path | None, prefs: dict[str, bool]) -> None:
+    if path is not None:
+        write_private(path, json.dumps(prefs, ensure_ascii=False, indent=0))
 
 
 def _page_path(name: str = "widget.html") -> Path:
@@ -1937,14 +2222,56 @@ async def fill_from_listing(
     try:
         convs = await asyncio.to_thread(_listed, settings, skype_token, limit)
         head = min(_FIRST_CHUNK, limit or _FIRST_CHUNK)
-        board.replace(await bootstrap([convs[:head]], directory, 0, me, seen, seed), busy=True)
+        unresolved_chunk = False
+        head_ignore = board.prefs["ignore_member_removed"]
+        dm_raw: dict[str, dict[str, str]] = {}
+        dm_fb: dict[str, dict[str, str]] = {}
+        first = await bootstrap(
+            [convs[:head]],
+            directory,
+            0,
+            me,
+            seen,
+            seed,
+            ignore_member_removed=head_ignore,
+            data_dir=board.data_dir,
+            delete_member_raw=dm_raw,
+            delete_member_fallback=dm_fb,
+        )
+        board.replace(first, busy=True, delete_member_raw=dm_raw, delete_member_fallback=dm_fb)
+        if not head_ignore and dm_raw:
+            unresolved_chunk = True
         if len(convs) > head:
-            rest = await bootstrap([convs[head:]], directory, 0, me, seen, seed, rank_offset=head)
-            board.replace(rest, busy=True)
+            rest_ignore = board.prefs["ignore_member_removed"]
+            rest_raw: dict[str, dict[str, str]] = {}
+            rest_fb: dict[str, dict[str, str]] = {}
+            rest = await bootstrap(
+                [convs[head:]],
+                directory,
+                0,
+                me,
+                seen,
+                seed,
+                rank_offset=head,
+                ignore_member_removed=rest_ignore,
+                data_dir=board.data_dir,
+                delete_member_raw=rest_raw,
+                delete_member_fallback=rest_fb,
+            )
+            board.replace(rest, busy=True, delete_member_raw=rest_raw, delete_member_fallback=rest_fb)
+            if not rest_ignore and rest_raw:
+                unresolved_chunk = True
         dropped = board.prune({str(conv.get("id") or "") for conv in convs}, started)
+        if unresolved_chunk:
+            async with board._pref_lock:
+                if board.prefs["ignore_member_removed"]:
+                    await board._apply_ignore_member_removed(True)
         log.info("web_bootstrap", rows=len(board.rows), listed=len(convs), seeded=len(seed), dropped=dropped)
     except Exception as exc:  # noqa: BLE001 — a failed fill leaves the seeded table, not a dead page
         log.error("web_bootstrap_failed", error=failure(exc), error_type=type(exc).__name__)
+        async with board._pref_lock:
+            if board.prefs["ignore_member_removed"]:
+                await board._apply_ignore_member_removed(True)
     finally:
         board.set_busy(False)  # a spinner that never stops is worse than no spinner
 
@@ -2018,6 +2345,7 @@ async def run(
             seen_path=seen_path,
             muted_path=settings.config_dir / "muted.json",
             sections_path=settings.config_dir / "sections.json",
+            prefs_path=settings.config_dir / "prefs.json",
             opener=None if opener in ("", "none") else opener.split(),
             open_scheme=open_scheme,
             browser=None if browser in ("", "none") else browser.split(),

@@ -133,6 +133,7 @@
         $spin = document.getElementById("spin"), $mode = document.getElementById("mode"),
         $header = document.querySelector("header");
   let rows = [], ws = null, pageVersion = null, opener = false, browser = false, meName = "", menuOpen = false, query = "", sel = "";
+  let serverPrefs = { ignore_member_removed: false };
   const CLOCK_TICK_MS = 30000;  // relative row times
   const TABS = { all: "Inbox", mention: "@", unread: "Unread", seen: "Seen", muted: "Muted" }, THEMES = ["auto", "light", "dark"];
   let tab = TABS[pref("tab")] ? pref("tab") : "all";
@@ -268,8 +269,12 @@
     $cog.classList.toggle("open", menuOpen);
     const old = $cog.querySelector(".menu"), scrolled = old?.scrollTop ?? 0;  // every render rebuilds it
     const f = old?.contains(document.activeElement) ? document.activeElement : null;
-    // A live frame would close a picker's open list: the menu shows nothing a frame changes.
-    if (menuOpen && f?.tagName === "SELECT" && !force) return;
+    // A live frame would close a picker's open list: update server-backed switches in place and keep the select open.
+    if (menuOpen && f?.tagName === "SELECT" && !force) {
+      const psw = old?.querySelector('[data-k="pref.ignore_member_removed"]');
+      if (psw) psw.checked = !!serverPrefs.ignore_member_removed;
+      return;
+    }
     old?.remove();
     if (!menuOpen) return;
     const menu = el("div", "menu"); menu.onclick = (e) => e.stopPropagation();
@@ -281,6 +286,16 @@
     const dbox = el("div"), lab = el("label", null, "Show avatars"), sw = el("input", "switch");
     sw.type = "checkbox"; sw.checked = avatars; sw.onchange = () => { avatars = sw.checked; keep("avatars", avatars ? "1" : "0"); render(); };
     lab.append(sw); dbox.append(el("h3", null, "Display"), lab);
+    const lbox = el("div"), llab = el("label", null, "Ignore member removed"), lsw = el("input", "switch");
+    lsw.type = "checkbox"; lsw.checked = !!serverPrefs.ignore_member_removed;
+    lsw.dataset.k = "pref.ignore_member_removed";
+    lsw.onchange = () => {
+      const next = lsw.checked;
+      if (!send({ pref: "ignore_member_removed", value: next })) { lsw.checked = !next; return; }
+      serverPrefs.ignore_member_removed = next;
+    };
+    llab.append(lsw);
+    lbox.append(el("h3", null, "Chat list"), llab, el("div", "hint", "Don't bump chats when someone is removed"));
     const aboxes = [["click", "Click opens"], ["midclick", "Middle click opens"]].map(([key, title]) => {
       const box = el("div"), seg = el("div", "seg");
       box.id = key;
@@ -295,7 +310,7 @@
       const b = el("button", chatnav === k ? "on" : "", lbl); b.onclick = () => { chatnav = k; keep("chatnav", k); render(); }; nseg.append(b);
     }
     nbox.append(el("h3", null, "Chat navigation"), nseg);
-    menu.append(tbox, dbox, ...aboxes, nbox);
+    menu.append(tbox, dbox, lbox, ...aboxes, nbox);
     if (tray) {
       const ybox = el("div"), yseg = el("div", "seg");
       ybox.id = "tray";
@@ -540,6 +555,7 @@
       if ("browser" in msg) browser = !!msg.browser;
       if ("me" in msg) meName = msg.me || "";
       if ("busy" in msg) { busy = !!msg.busy; $spin.hidden = !busy; }
+      if (msg.prefs && typeof msg.prefs === "object") serverPrefs = { ...serverPrefs, ...msg.prefs };
       if (msg.rows) { rows = msg.rows; live = !busy; secs.set(msg.sections); render(); publish(); news(); }
       if (msg.presence) { paintPresence(msg.presence); own.paint(msg.self); }
       if ("link" in msg) banner.link(msg.link);
