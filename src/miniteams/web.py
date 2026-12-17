@@ -522,35 +522,38 @@ async def bootstrap(
             recent = await _recent(row["id"], directory) if need_recent else []
             if stub:
                 await _resolve_stub(row, recent, directory)
-            if not row["last_id"] and recent:
-                # A listing without lastMessage (activity known from the thread version only): the
-                # newest history message gives the row a target, so its deep link lands on a
-                # message. The chat-only link form makes the desktop client reload (it drops calls).
-                row["last_id"] = str(recent[-1].get("id") or "")
-            if scan:
-                await _scan_mentions(row, recent, directory, me)
             raw_last = conv.get("lastMessage") or {}
-            last_type = str(raw_last.get("messagetype") or "")
-            synthetic_last_id = not str(raw_last.get("id") or "")
-            if not last_type:
-                # Meeting chats often omit `lastMessage` and bump `version` on member removals.
-                silent = frozenset(_SILENT_TYPES)
+            empty_last = not (raw_last.get("originalarrivaltime") or raw_last.get("composetime"))
+            silent = frozenset(_SILENT_TYPES)
+            top: dict[str, Any] | None = None
+            if empty_last:
+                # Meeting chats often omit `lastMessage` and bump `version` on read/member updates:
+                # date the row from its newest real message so opening or removing a member never
+                # promotes a dormant meeting to the top of the list.
                 if recent:
-                    top_msg = _latest_eligible(recent, exclude=silent)
-                    if top_msg is not None:
-                        last_type = str(top_msg.get("messagetype") or "")
-                elif data_dir is not None:
+                    top = _latest_eligible(recent, exclude=silent)
+                if top is None and data_dir is not None:
                     chat_dir = await _archived_chat_dir(data_dir, row["id"], str(seeded.get("dir") or ""))
                     if chat_dir is not None:
-                        top: dict[str, Any] | None = None
                         with contextlib.suppress(ArchiveUnavailable):
                             top = await io("history", latest_message, chat_dir, exclude_types=silent)
-                        if top is not None:
-                            last_type = str(top.get("messagetype") or "")
+                if top is not None:
+                    snap = await _message_snap(top, directory, me)
+                    if snap["last_activity"]:
+                        snap["synthetic_last_id"] = "1"
+                        _apply_activity(row, snap)
+                    elif not row["last_id"] and snap["last_id"]:
+                        row["last_id"] = snap["last_id"]
+            elif not row["last_id"] and recent:
+                if (top_msg := _latest_eligible(recent, exclude=silent)) is not None:
+                    row["last_id"] = str(top_msg.get("id") or "")
+            if scan:
+                await _scan_mentions(row, recent, directory, me)
+            last_type = str(raw_last.get("messagetype") or (top.get("messagetype") if top else "") or "")
             if last_type == _DELETE_MEMBER:
                 if delete_member_raw is not None:
                     snap = _activity_snap(row)
-                    if synthetic_last_id:
+                    if empty_last or not str(raw_last.get("id") or ""):
                         snap["synthetic_last_id"] = "1"
                     delete_member_raw[row["id"]] = snap
                 if ignore_member_removed:
@@ -564,6 +567,8 @@ async def bootstrap(
                         me=me,
                     )
                     if fallback is not None:
+                        if empty_last:
+                            fallback["synthetic_last_id"] = "1"
                         if delete_member_fallback is not None:
                             delete_member_fallback[row["id"]] = fallback
                         _apply_activity(row, fallback)
@@ -814,7 +819,8 @@ class Board:
         self._pref_lock = asyncio.Lock()
         self._delete_member_raw: dict[str, dict[str, str]] = {}
         self._delete_member_fallback: dict[str, dict[str, str]] = {}
-        self._seeded_delete_member: set[str] = set()
+        self._seeded_provisional: set[str] = set()
+        self._live_threads: set[str] = set()
         self.opener = opener  # argv for the deep link (Teams app clicks, Open in Teams); None = Teams web
         self.open_scheme = open_scheme
         self.browser = browser  # argv for a list row's Teams web links and chat pages; None = own browser
@@ -894,11 +900,11 @@ class Board:
             row.setdefault("mention", None)
             seeded_entry = self.seed.get(row["id"]) or {}
             if seeded_entry.get("last_type") == _DELETE_MEMBER:
-                self._seeded_delete_member.add(row["id"])
+                self._seeded_provisional.add(row["id"])
                 self._delete_member_raw[row["id"]] = _activity_snap(row)
             elif seeded_entry and not seeded_entry.get("last_type") and not seeded_entry.get("last_id"):
-                # Empty lastMessage fell back to `version`: allow bootstrap to replace it if resolved back.
-                self._seeded_delete_member.add(row["id"])
+                # Empty lastMessage fell back to `version`: allow bootstrap to replace it with a real date.
+                self._seeded_provisional.add(row["id"])
 
     async def archived_label(self, thread_id: str) -> str:
         """The name the archive has for a chat, re-reading the index when it has moved on.
@@ -956,12 +962,12 @@ class Board:
             live = self.rows.get(thread_id)
             if (
                 live
-                and thread_id not in self._seeded_delete_member
+                and thread_id not in self._seeded_provisional
                 and str(live.get("last_activity") or "") > str(row.get("last_activity") or "")
             ):
                 live["muted"] = row["muted"]  # a new message carries no mute: the snapshot's stands
                 continue  # the stream already knows better than the listing did
-            self._seeded_delete_member.discard(thread_id)
+            self._seeded_provisional.discard(thread_id)
             row["typing"] = live["typing"] if live else []
             row["seen_at"] = self._seen.get(thread_id)
             row.setdefault("mention", None)
@@ -991,13 +997,15 @@ class Board:
         gone = [
             thread_id
             for thread_id, row in self.rows.items()
-            if thread_id not in keep and str(row.get("last_activity") or "") <= newer_than
+            if thread_id not in keep
+            and thread_id not in self._live_threads
+            and str(row.get("last_activity") or "") <= newer_than
         ]
         for thread_id in gone:
             del self.rows[thread_id]
             self._delete_member_raw.pop(thread_id, None)
             self._delete_member_fallback.pop(thread_id, None)
-            self._seeded_delete_member.discard(thread_id)
+            self._seeded_provisional.discard(thread_id)
         return len(gone)
 
     # --- seen marker (page verb) ---
@@ -1032,6 +1040,10 @@ class Board:
         row = self.rows.get(thread_id)
         if row is None or not row.get("last_id") or self.directory is None:
             return False
+        read_id = str(row.get("read_id") or "")
+        # Idempotent: avoid bumping Teams `version` on already-read chats (empty-lastMessage meetings).
+        if read_id and not is_unread(str(row["last_id"]), read_id) and not row.get("mention"):
+            return True
         try:
             await asyncio.to_thread(
                 mark_read, self.directory.settings, self.directory.skype_token, thread_id, row["last_id"]
@@ -1432,7 +1444,8 @@ class Board:
         else:
             self._delete_member_raw.pop(thread_id, None)
             self._delete_member_fallback.pop(thread_id, None)
-        self._seeded_delete_member.discard(thread_id)
+        self._seeded_provisional.discard(thread_id)
+        self._live_threads.add(thread_id)
         sender = "" if is_activity(msgtype) else await sender_of(resource, self.directory)
         # A bare-id label is a failed lookup: retry it (Directory spaces transient retries 60s apart).
         await self._relabel(thread_id, row, msgtype)
@@ -1786,7 +1799,7 @@ class Board:
                 continue
             if (fb := self._delete_member_fallback.get(tid)) is not None:
                 _apply_activity(row, fb)
-                self._seeded_delete_member.discard(tid)
+                self._seeded_provisional.discard(tid)
             else:
                 unresolved.append(tid)
         if not unresolved:
@@ -1818,10 +1831,12 @@ class Board:
                         or tid in self._delete_member_fallback
                     ):
                         continue
+                    if self._delete_member_raw[tid].get("synthetic_last_id"):
+                        snap["synthetic_last_id"] = "1"
                     self._delete_member_fallback[tid] = snap
                     if (row := self.rows.get(tid)) is not None:
                         _apply_activity(row, snap)
-                        self._seeded_delete_member.discard(tid)
+                        self._seeded_provisional.discard(tid)
         finally:
             self._pref_busy = False
             self.broadcast()
