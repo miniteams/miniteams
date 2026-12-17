@@ -40,6 +40,20 @@ from .drafts import (
     unused_client_id,
 )
 from .follow import is_call_id, lock_held, lock_path, transcript_files
+from .group_chat import (
+    add_members,
+    clean_topic,
+    collect_members,
+    create_group_chat,
+    fetch_thread_roster,
+    parse_history,
+    parse_thread_ref,
+    remove_member,
+    rename_chat,
+    require_group_chat,
+    resolve_member_target,
+    search_people,
+)
 from .http import failure
 from .mcp_api import ApiReader
 from .messages import (
@@ -54,7 +68,7 @@ from .messages import (
 )
 from .presence import same_chat
 from .render import card_entries, cards_text
-from .send import NOTES_THREAD, edit_message, react, send_message, valid_reaction_key
+from .send import NOTES_THREAD, edit_message, react, send_message, too_long, valid_reaction_key
 from .watch import note_sent
 
 log = structlog.get_logger()
@@ -123,7 +137,7 @@ def _validate(tool: Tool, args: Any) -> dict[str, Any]:
     for name in tool.required:
         if name not in args:
             raise RpcError(_INVALID_PARAMS, f"missing argument: {name}")
-    types = {"string": str, "integer": int, "boolean": bool}
+    types = {"string": str, "integer": int, "boolean": bool, "array": list}
     for name, value in args.items():
         prop = tool.schema.get(name)
         if prop is None:
@@ -132,6 +146,12 @@ def _validate(tool: Tool, args: Any) -> dict[str, Any]:
         # bool is an int in Python: an integer argument must not take true/false.
         if not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
             raise RpcError(_INVALID_PARAMS, f"{name} must be {prop['type']}")
+        if isinstance(value, list) and "items" in prop:
+            item_spec = prop["items"]
+            item_kind = types[item_spec["type"]]
+            for item in value:
+                if not isinstance(item, item_kind) or (item_kind is int and isinstance(item, bool)):
+                    raise RpcError(_INVALID_PARAMS, f"{name} items must be {item_spec['type']}")
         if "enum" in prop and value not in prop["enum"]:
             raise RpcError(_INVALID_PARAMS, f"{name} must be one of {', '.join(prop['enum'])}")
         if "minimum" in prop and value < prop["minimum"]:
@@ -961,6 +981,13 @@ class Session:
         """Name stamped on outgoing messages, read from the token cache."""
         return self.source.display_name()
 
+    def substrate_token(self) -> str | None:
+        """Silent Substrate people-search token; None when signed out or unavailable."""
+        try:
+            return self.source.substrate_token()
+        except Exception:  # noqa: BLE001 — degrade gracefully to local names.db
+            return None
+
     def _pending(self) -> dict[str, Any]:
         assert self._flow is not None
         return {
@@ -1303,6 +1330,181 @@ def _react(server: Server, args: dict[str, Any]) -> dict[str, Any]:
     return {"thread_id": thread_id, "message_id": message_id, "key": key, "removed": remove}
 
 
+def _search_people(server: Server, args: dict[str, Any]) -> dict[str, Any]:
+    query = args["query"].strip()
+    if not query:
+        raise ToolError("query must be a non-empty string")
+    limit = args.get("limit", 10)
+    directory = server.archive.directory()
+    hits = search_people(
+        server.settings,
+        query,
+        substrate_token=server.session.substrate_token(),
+        directory=directory,
+        limit=limit,
+    )
+    return {"people": hits}
+
+
+def _create_chat(server: Server, args: dict[str, Any]) -> dict[str, Any]:
+    members = list(args.get("members") or [])
+    from_chat = args.get("from_chat")
+    exclude = list(args.get("exclude") or [])
+    if not members and not from_chat:
+        raise ToolError("give at least one entry in members or from_chat")
+    try:
+        topic = clean_topic(args.get("topic"), required=False)
+        from_chats = [parse_thread_ref(from_chat)] if from_chat else []
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    message = args.get("message")
+    if isinstance(message, str) and message.strip() and too_long(message):
+        raise ToolError("message too long for Teams")
+
+    skype_token, _ = server.session.tokens()
+    me = server.session.mri()
+    if not me:
+        raise ToolError("cannot determine own MRI from token")
+    directory = server.archive.directory()
+    sub_tok = server.session.substrate_token()
+    try:
+        kept, _skipped, excluded = collect_members(
+            server.settings,
+            skype_token,
+            people=members,
+            from_chats=from_chats,
+            exclude=exclude,
+            skip_mris={me},
+            substrate_token=sub_tok,
+            directory=directory,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise ToolError(str(exc)) from exc
+    except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+        raise ToolError(f"import roster failed: {failure(exc)}") from exc
+    if not kept:
+        raise ToolError("no other members left after exclusions")
+
+    display_name = server.session.display_name()
+    tid = _write(
+        lambda: create_group_chat(
+            server.settings,
+            skype_token,
+            me,
+            [m["mri"] for m in kept],
+            topic=topic,
+            message=message,
+            display_name=display_name,
+            on_message_sent=lambda cid: note_sent(server.settings, cid),
+        ),
+        "create chat",
+    )
+    if directory is not None:
+        directory.forget(tid)
+    return {"thread_id": tid, "topic": topic, "members": kept, "excluded": excluded}
+
+
+def _add_chat_members(server: Server, args: dict[str, Any]) -> dict[str, Any]:
+    members = list(args.get("members") or [])
+    from_chat = args.get("from_chat")
+    exclude = list(args.get("exclude") or [])
+    if not members and not from_chat:
+        raise ToolError("give at least one entry in members or from_chat")
+    try:
+        tid = require_group_chat(args["thread_id"])
+        from_chats = [parse_thread_ref(from_chat)] if from_chat else []
+        share_ms, history_label = parse_history(args.get("history", "all"), days=args.get("history_days"))
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+    skype_token, _ = server.session.tokens()
+    directory = server.archive.directory()
+    sub_tok = server.session.substrate_token()
+    try:
+        existing = fetch_thread_roster(server.settings, skype_token, tid, directory=directory)
+        existing_mris = {m["mri"] for m in existing}
+        kept, skipped, excluded = collect_members(
+            server.settings,
+            skype_token,
+            people=members,
+            from_chats=from_chats,
+            exclude=exclude,
+            skip_mris=existing_mris,
+            substrate_token=sub_tok,
+            directory=directory,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise ToolError(str(exc)) from exc
+    except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+        raise ToolError(f"fetch roster failed: {failure(exc)}") from exc
+
+    if kept:
+        _write(
+            lambda: add_members(
+                server.settings,
+                skype_token,
+                tid,
+                [m["mri"] for m in kept],
+                share_history_time=share_ms,
+            ),
+            "add members",
+        )
+        if directory is not None:
+            directory.forget(tid)
+    return {
+        "thread_id": tid,
+        "added": kept,
+        "skipped_existing": skipped,
+        "excluded": excluded,
+        "history": history_label,
+    }
+
+
+def _remove_chat_member(server: Server, args: dict[str, Any]) -> dict[str, Any]:
+    member = args["member"].strip()
+    if not member:
+        raise ToolError("member query is required")
+    try:
+        tid = require_group_chat(args["thread_id"])
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    skype_token, _ = server.session.tokens()
+    directory = server.archive.directory()
+    try:
+        target = resolve_member_target(
+            server.settings,
+            skype_token,
+            tid,
+            member,
+            creator_mri=server.session.mri(),
+            substrate_token=server.session.substrate_token(),
+            directory=directory,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise ToolError(str(exc)) from exc
+    except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+        raise ToolError(f"fetch roster failed: {failure(exc)}") from exc
+
+    _write(lambda: remove_member(server.settings, skype_token, tid, target["mri"]), "remove member")
+    if directory is not None:
+        directory.forget(tid)
+    return {"thread_id": tid, "removed": target}
+
+
+def _rename_chat(server: Server, args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        tid = require_group_chat(args["thread_id"])
+        cleaned = clean_topic(args["topic"], required=True)
+        assert cleaned is not None
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    skype_token, _ = server.session.tokens()
+    _write(lambda: rename_chat(server.settings, skype_token, tid, cleaned), "rename chat")
+    if directory := server.archive.directory():
+        directory.forget(tid)
+    return {"thread_id": tid, "topic": cleaned}
+
+
 def _login(server: Server, args: dict[str, Any]) -> dict[str, Any]:
     state = server.session.login()
     if state.get("state") == "signed_out":
@@ -1391,6 +1593,17 @@ TOOLS: tuple[Tool, ...] = (
         required=("query",),
     ),
     Tool(
+        "search_people",
+        "Search people in the Teams directory (native Substrate suggestions) and local names.db by name or "
+        "email. Returns MRI, display name, email, job title, and source.",
+        {
+            "query": {"type": "string", "description": "name or email fragment"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+        },
+        _search_people,
+        required=("query",),
+    ),
+    Tool(
         "send_message",
         "Post a message to a chat as you, now or at `send_at` (Teams holds it until then). Get "
         "the chat id from find_chats; `48:notes` is your own Notes. Markdown and :shortcode: render as in "
@@ -1463,6 +1676,94 @@ TOOLS: tuple[Tool, ...] = (
         read_only=False,
         destructive=True,
         required=("thread_id", "message_id", "key"),
+    ),
+    Tool(
+        "create_chat",
+        "Create a named private group chat with the specified members and/or human members imported from "
+        "another conversation (excluding bots/apps and any `exclude` entries). Creator is always included.",
+        {
+            "members": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "person names, emails, or raw 8: MRIs",
+            },
+            "topic": {"type": "string", "description": "group chat title"},
+            "from_chat": {
+                "type": "string",
+                "description": (
+                    "source conversation id or Teams /l/chat/... link whose human members are imported"
+                ),
+            },
+            "exclude": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "name fragments or MRIs to drop from the roster",
+            },
+            "message": {"type": "string", "description": "optional first message to send"},
+        },
+        _create_chat,
+        read_only=False,
+    ),
+    Tool(
+        "add_chat_members",
+        "Add members (and/or human members imported from another chat) to an existing private group chat, "
+        "skipping people already present. Shares all history by default (`all`); use `none` or `days` "
+        "(with `history_days`) to restrict.",
+        {
+            "thread_id": {
+                "type": "string",
+                "description": "target private group chat id or /l/chat/... link",
+            },
+            "members": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "person names, emails, or raw 8: MRIs",
+            },
+            "from_chat": {
+                "type": "string",
+                "description": "source conversation id or /l/chat/... link whose human members are imported",
+            },
+            "exclude": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "name fragments or MRIs to drop",
+            },
+            "history": {"type": "string", "enum": ["all", "none", "days"]},
+            "history_days": {"type": "integer", "minimum": 1},
+        },
+        _add_chat_members,
+        read_only=False,
+        required=("thread_id",),
+    ),
+    Tool(
+        "remove_chat_member",
+        "Remove a member (or 'me' to leave) from an existing private group chat. Removing someone does not "
+        "un-share history they could already read.",
+        {
+            "thread_id": {
+                "type": "string",
+                "description": "target private group chat id or /l/chat/... link",
+            },
+            "member": {"type": "string", "description": "member name, email, raw 8: MRI, or 'me'"},
+        },
+        _remove_chat_member,
+        read_only=False,
+        destructive=True,
+        required=("thread_id", "member"),
+    ),
+    Tool(
+        "rename_chat",
+        "Set or change the topic (display name) of an existing private group chat.",
+        {
+            "thread_id": {
+                "type": "string",
+                "description": "target private group chat id or /l/chat/... link",
+            },
+            "topic": {"type": "string", "description": "new group chat title"},
+        },
+        _rename_chat,
+        read_only=False,
+        required=("thread_id", "topic"),
     ),
     Tool(
         "login",

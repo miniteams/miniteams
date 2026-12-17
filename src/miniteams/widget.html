@@ -114,6 +114,7 @@
   <div class="seg" id="tabs"></div>
   <input id="q" type="search" placeholder="filter" autocomplete="off" spellcheck="false" aria-label="filter chats by name">
   <div class="seg" id="mode" role="group" aria-label="arrange chats" hidden></div>
+  <button id="newchat" class="icbtn" title="New chat" aria-label="New chat">+</button>
   <div id="own"></div>
   <div class="cog" id="cog"><button id="gear" title="options">⚙</button></div>
 </header>
@@ -124,7 +125,7 @@
 <div id="spin" class="spin" hidden title="loading the live list…"></div>
 <script>
 (() => {
-  // ui.js defines store keep q pref el hue initials wsUrl signIn dial backoff isSeen mentioned kind rowTitle ago foldText filters named marked mentionLine preview likeTitle focusIn itemKey itemOf placeItems rowCache rowActions sectionList linkBanner ownStatus caret firstLine completion insertText formatBar imageQueue sendQueue
+  // ui.js defines store keep q pref el hue initials wsUrl signIn dial backoff isSeen mentioned kind rowTitle ago foldText filters named marked mentionLine preview likeTitle focusIn itemKey itemOf placeItems rowCache rowActions sectionList linkBanner ownStatus caret firstLine completion insertText formatBar imageQueue sendQueue peoplePicker newChatDialog
   /* ui.js */
   const $rows = document.getElementById("rows"), $empty = document.getElementById("empty"),
         $tabs = document.getElementById("tabs"), $banner = document.getElementById("banner"),
@@ -540,9 +541,20 @@
   addEventListener("click", () => { if (menuOpen) { menuOpen = false; renderHeader(); } });
   addEventListener("keydown", (e) => { if (e.key === "Escape" && menuOpen) { menuOpen = false; renderHeader(); } });
   addEventListener("keydown", (e) => {
-    if (e.key !== "r" || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.("input, textarea")) return;
+    if (e.key !== "r" || e.ctrlKey || e.metaKey || e.altKey || newChat.dialog.open || e.target.closest?.("input, textarea")) return;
     if (sel && pick().some((r) => r.id === sel)) { e.preventDefault(); openReply(sel); }
   });
+
+  const newChat = newChatDialog({
+    send,
+    rows: () => rows,
+    onCreated: (id) => {
+      if (aim(false) === "here") location.assign(chatPage(id));
+      else if (browser) send({ open: id, chat: true, ...(chatnav === "split" && { chatnav }) });
+      else if (!window.open(chatPage(id), "_blank", "noopener")) location.assign(chatPage(id));
+    },
+  });
+  document.getElementById("newchat").onclick = () => newChat.open();
 
   const retry = backoff();
   const connect = () => {
@@ -558,15 +570,16 @@
       if ("me" in msg) meName = msg.me || "";
       if ("busy" in msg) { busy = !!msg.busy; $spin.hidden = !busy; }
       if (msg.prefs && typeof msg.prefs === "object") serverPrefs = { ...serverPrefs, ...msg.prefs };
-      if (msg.rows) { rows = msg.rows; live = !busy; secs.set(msg.sections); render(); publish(); news(); }
+      if (msg.rows) { rows = msg.rows; live = !busy; secs.set(msg.sections); render(); newChat.refreshChats(); publish(); news(); }
       if (msg.presence) { paintPresence(msg.presence); own.paint(msg.self); }
       if ("link" in msg) banner.link(msg.link);
       if ("setpresence" in msg) own.answered(msg);
+      if (newChat.onFrame(msg)) return;
       if (msg.complete) complete.answered(msg);
       if (msg.sent) { if (msg.ok) sends.done(msg.sent); else sends.fail(msg.sent, msg.unsure ? UNSURE : msg.error || "not sent"); }
     };
     ws.onclose = () => {
-      banner.closed(); own.closed();
+      banner.closed(); own.closed(); newChat.lost();
       live = false; before = null; publish();
       sends.lost();
       setTimeout(connect, retry.next());  // server restarts → page recovers alone

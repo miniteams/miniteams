@@ -49,3 +49,4 @@
 | [045](045-search-transcripts.md) | Search the local transcripts | shipped |
 | [046](046-markdown-tables.md) | Markdown tables | shipped |
 | [047](047-filter-member-removed.md) | Filter out member removed events from chat list activity | shipped |
+| [048](048-group-chat-management.md) | Create and manage named private group chats | shipped |

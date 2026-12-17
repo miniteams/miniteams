@@ -397,12 +397,13 @@ async def test_the_chat_header_is_ten_tabs_from_the_filter_with_many_rows(split:
     zone = (
         "(e => e.closest('#msgs') ? 'thread' : e.closest('#tools') ? 'toolbar' : '')(document.activeElement)"
     )
-    for _ in range(18):
+    for _ in range(19):
         await page.keyboard.press("Tab")
         path.append(await page.evaluate(zone) or await _focused(page))
         if path[-1] == "#reply":
             break
     assert path == [
+        "#newchat",  # spec 048: new group chat button beside the filter
         "k:tab:all",
         "k:tab:mention",
         "k:tab:unread",

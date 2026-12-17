@@ -1622,3 +1622,241 @@
     };
     return { list, busy, held: (id) => !!queues.get(id)?.paused && !failed(id), push, resume, done, fail, lost, discard, wake, save, load, draw };
   };
+
+  // Spec 048: reusable people picker (Substrate + local search, removable chips, import from another chat).
+  const peoplePicker = ({ send, rows, excludeMris = () => new Set(), onChange = () => {}, onOpenImport = () => {}, placeholder = "Search people by name or email…" }) => {
+    const root = el("div", "ncpick");
+    const row = el("div", "ncpick-row");
+    const qIn = el("input");
+    Object.assign(qIn, { type: "search", placeholder, autocomplete: "off", spellcheck: false });
+    qIn.setAttribute("aria-label", "Search people");
+    const impBtn = el("button", "ncsub", "Import from chat");
+    impBtn.type = "button";
+    row.append(qIn, impBtn);
+
+    const chips = el("div", "ncchips");
+    const res = el("div", "ncres"); res.hidden = true; res.setAttribute("role", "listbox"); res.setAttribute("aria-label", "People suggestions");
+
+    const impBox = el("div", "ncimp"); impBox.hidden = true;
+    const impHd = el("div", "ncimp-hd");
+    const impClose = el("button", "ncsub", "Close"); impClose.type = "button";
+    impHd.append(el("span", null, "Import members from chat"), impClose);
+    const impQ = el("input");
+    Object.assign(impQ, { type: "search", placeholder: "Filter chats…", autocomplete: "off", spellcheck: false });
+    impQ.setAttribute("aria-label", "Filter chats to import from");
+    const impList = el("div", "ncimp-list");
+    const impNote = el("div", "ncnote"); impNote.hidden = true;
+    impBox.append(impHd, impQ, impList, impNote);
+
+    root.append(row, chips, res, impBox);
+
+    const selected = new Map();  // mri -> name
+    let timer = 0, lastQuery = "", pendingRoster = "";
+
+    const renderChips = () => {
+      chips.replaceChildren(...[...selected.entries()].map(([mri, name]) => {
+        const c = el("span", "ncchip");
+        const rm = el("button", null, "×"); rm.type = "button";
+        rm.setAttribute("aria-label", "Remove " + (name || mri));
+        rm.onclick = () => { selected.delete(mri); renderChips(); onChange(); };
+        c.append(el("span", null, name || mri), rm);
+        return c;
+      }));
+    };
+    const addPerson = (mri, name) => {
+      if (!mri || excludeMris().has(mri) || selected.has(mri)) return false;
+      selected.set(mri, name || mri);
+      renderChips();
+      onChange();
+      return true;
+    };
+    const renderChats = () => {
+      const f = foldText(impQ.value.trim())[0];
+      const all = (rows ? rows() : []).filter((r) => r && r.id && !r.id.startsWith("48:"));
+      const shown = f ? all.filter((r) => foldText(r.label || r.id)[0].includes(f)) : all;
+      if (!shown.length) {
+        impList.replaceChildren(el("div", "ncnote", all.length ? "No matching chats" : "No chats loaded yet"));
+        return;
+      }
+      impList.replaceChildren(...shown.slice(0, 30).map((r) => {
+        const b = el("button", "ncitem"); b.type = "button";
+        b.append(el("strong", null, r.label || r.id));
+        b.onclick = () => {
+          pendingRoster = r.id;
+          impNote.hidden = false; impNote.textContent = "Loading members…";
+          if (!send({ chat_roster: r.id })) {
+            pendingRoster = "";
+            impNote.textContent = "Disconnected";
+          }
+        };
+        return b;
+      }));
+    };
+    impBtn.onclick = () => {
+      impBox.hidden = !impBox.hidden;
+      if (!impBox.hidden) { impQ.value = ""; impNote.hidden = true; onOpenImport(); renderChats(); impQ.focus(); }
+    };
+    impClose.onclick = () => { impBox.hidden = true; impNote.hidden = true; pendingRoster = ""; };
+    impQ.addEventListener("input", renderChats);
+
+    qIn.addEventListener("input", () => {
+      clearTimeout(timer);
+      const val = qIn.value.trim();
+      if (!val) { lastQuery = ""; res.hidden = true; res.replaceChildren(); return; }
+      timer = setTimeout(() => {
+        lastQuery = val;
+        if (!send({ people_search: val })) {
+          lastQuery = "";
+          res.replaceChildren(el("div", "ncnote", "Disconnected"));
+          res.hidden = false;
+        }
+      }, 160);
+    });
+    qIn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !res.hidden) {
+        const first = res.querySelector("button.ncitem");
+        if (first) { e.preventDefault(); first.click(); }
+      }
+    });
+
+    const onFrame = (m) => {
+      if (typeof m.people_search === "string") {
+        if (m.people_search !== lastQuery) return false;
+        const items = Array.isArray(m.items) ? m.items : [];
+        const skip = excludeMris();
+        const avail = items.filter((p) => p && p.mri && !p.me && !skip.has(p.mri) && !selected.has(p.mri));
+        if (!avail.length) {
+          const other = items.some((p) => p && p.mri && !p.me);
+          res.replaceChildren(el("div", "ncnote", m.error || (other ? "Already selected" : "No matching people")));
+        } else {
+          res.replaceChildren(...avail.map((p) => {
+            const b = el("button", "ncitem"); b.type = "button"; b.setAttribute("role", "option");
+            const sub = [p.email, p.job_title, p.source === "local" ? "local" : ""].filter(Boolean).join(" · ");
+            b.append(el("strong", null, p.name || p.mri), ...(sub ? [el("small", null, sub)] : []));
+            b.onclick = () => {
+              addPerson(p.mri, p.name);
+              qIn.value = ""; lastQuery = ""; res.hidden = true; res.replaceChildren(); qIn.focus();
+            };
+            return b;
+          }));
+        }
+        res.hidden = false;
+        return true;
+      }
+      if (typeof m.chat_roster === "string" && pendingRoster && m.chat_roster === pendingRoster) {
+        pendingRoster = "";
+        if (m.error) { impNote.hidden = false; impNote.textContent = m.error; return true; }
+        let added = 0;
+        for (const p of m.members || []) {
+          if (p && !p.me && addPerson(p.mri, p.name)) added++;
+        }
+        impBox.hidden = true;
+        impNote.hidden = true;
+        if (!added) {
+          res.replaceChildren(el("div", "ncnote", "All members of that chat are already selected"));
+          res.hidden = false;
+        }
+        return true;
+      }
+      return false;
+    };
+
+    const reset = () => {
+      clearTimeout(timer); lastQuery = ""; pendingRoster = "";
+      selected.clear(); qIn.value = ""; impQ.value = "";
+      res.hidden = true; res.replaceChildren(); impBox.hidden = true; impNote.hidden = true;
+      renderChips();
+      onChange();
+    };
+    const refreshChats = () => { if (!impBox.hidden) renderChats(); };
+    const lost = () => {
+      clearTimeout(timer);
+      if (pendingRoster) { pendingRoster = ""; impNote.hidden = false; impNote.textContent = "Connection lost"; }
+      if (lastQuery) { lastQuery = ""; res.replaceChildren(el("div", "ncnote", "Connection lost")); res.hidden = false; }
+    };
+    return {
+      el: root,
+      searchInput: qIn,
+      mris: () => [...selected.keys()],
+      size: () => selected.size,
+      onFrame,
+      refreshChats,
+      lost,
+      reset,
+    };
+  };
+
+  // Spec 048: New group chat modal shared by widget.html and split chat.html.
+  const newChatDialog = ({ send, rows, onCreated }) => {
+    const dlg = el("dialog", "ncdlg");
+    dlg.id = "newchat-dlg"; dlg.setAttribute("aria-label", "New group chat");
+    const form = el("form");
+    const hd = el("div", "nchd");
+    const closeX = el("button", "icbtn", "×"); closeX.type = "button"; closeX.setAttribute("aria-label", "Close");
+    hd.append(el("h2", null, "New group chat"), closeX);
+
+    const body = el("div", "ncbody");
+    const topicLbl = el("label", "ncfld", "Chat name");
+    const topicIn = el("input"); topicIn.id = "nc-topic"; topicIn.type = "text"; topicIn.placeholder = "Optional group chat name"; topicIn.maxLength = 250;
+    topicLbl.append(topicIn);
+
+    const pplLbl = el("div", "ncfld"); pplLbl.append(el("span", null, "Members"));
+    let busy = false;
+    const goBtn = el("button", "ncgo", "Create chat"); goBtn.type = "submit"; goBtn.disabled = true;
+    const syncBtn = () => { goBtn.disabled = busy || picker.size() === 0; goBtn.textContent = busy ? "Creating…" : "Create chat"; };
+    const picker = peoplePicker({ send, rows, onChange: syncBtn });
+    pplLbl.append(picker.el);
+
+    const msgLbl = el("label", "ncfld", "First message (optional)");
+    const msgIn = el("textarea"); msgIn.id = "nc-msg"; msgIn.rows = 2; msgIn.placeholder = "Say hello…";
+    msgLbl.append(msgIn);
+
+    const err = el("div", "ncerr"); err.setAttribute("role", "status");
+    body.append(topicLbl, pplLbl, msgLbl, err);
+
+    const foot = el("div", "ncfoot");
+    const cancelBtn = el("button", "ncsub", "Cancel"); cancelBtn.type = "button";
+    foot.append(cancelBtn, goBtn);
+    form.append(hd, body, foot);
+    dlg.append(form);
+    document.body.append(dlg);
+
+    const close = () => { if (dlg.open) dlg.close(); };
+    closeX.onclick = cancelBtn.onclick = close;
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) close(); });
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (busy || picker.size() === 0) return;
+      err.textContent = "";
+      busy = true; syncBtn();
+      const payload = { members: picker.mris() };
+      if (topicIn.value.trim()) payload.topic = topicIn.value.trim();
+      if (msgIn.value.trim()) payload.message = msgIn.value.trim();
+      if (!send({ chat_create: payload })) {
+        busy = false; syncBtn(); err.textContent = "Disconnected — try again";
+      }
+    });
+
+    const open = () => {
+      busy = false; err.textContent = "";
+      topicIn.value = ""; msgIn.value = "";
+      picker.reset();
+      if (!dlg.open) dlg.showModal();
+      topicIn.focus();
+    };
+    const onFrame = (m) => {
+      if (dlg.open && picker.onFrame(m)) return true;
+      if ("chat_create" in m) {
+        busy = false; syncBtn();
+        if (m.ok && m.thread_id) { close(); onCreated(m.thread_id); }
+        else err.textContent = m.error || "Could not create chat";
+        return true;
+      }
+      return false;
+    };
+    const lost = () => {
+      picker.lost();
+      if (busy) { busy = false; syncBtn(); err.textContent = "Connection lost — check if the chat was created"; }
+    };
+    return { open, close, onFrame, lost, refreshChats: picker.refreshChats, dialog: dlg };
+  };

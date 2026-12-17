@@ -151,6 +151,7 @@ def test_tools_list_and_read_only(settings: Settings, data: Path) -> None:
         "search_messages",
         "read_transcript",
         "search_transcripts",
+        "search_people",
         "login",
     ]
     writes = [
@@ -160,11 +161,15 @@ def test_tools_list_and_read_only(settings: Settings, data: Path) -> None:
         "update_scheduled",
         "update_message",
         "react",
+        "create_chat",
+        "add_chat_members",
+        "remove_chat_member",
+        "rename_chat",
     ]
-    assert [t["name"] for t in tools] == reads[:5] + writes + reads[5:]
+    assert [t["name"] for t in tools] == reads[:-1] + writes + reads[-1:]
     assert all(t["inputSchema"]["type"] == "object" for t in tools)
     assert [t["name"] for t in tools if not t["annotations"]["readOnlyHint"]] == writes
-    destructive = ["cancel_scheduled", "update_scheduled", "update_message", "react"]
+    destructive = ["cancel_scheduled", "update_scheduled", "update_message", "react", "remove_chat_member"]
     assert [t["name"] for t in tools if t["annotations"]["destructiveHint"]] == destructive
     listed = _rpc(_server(settings, data, read_only=True), "tools/list")["result"]["tools"]
     assert [t["name"] for t in listed] == reads

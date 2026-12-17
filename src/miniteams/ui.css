@@ -160,3 +160,71 @@
   .qacts button:hover { color: var(--accent); border-color: var(--accent); }
   .qacts button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   .q textarea { display: block; width: 100%; resize: vertical; font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; padding: 4px 8px; }
+  /* Spec 048: new chat button, modal dialog, shared people picker, and in-chat group controls. */
+  .icbtn { flex: none; border: 0; background: transparent; color: var(--dim); font-size: 18px; line-height: 1; width: 28px; height: 28px; padding: 0;
+    border-radius: 8px; cursor: pointer; display: grid; place-items: center; }
+  .icbtn:hover { background: var(--panel-2); color: var(--accent); }
+  .icbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  dialog.ncdlg { width: min(440px, calc(100vw - 24px)); max-height: calc(100vh - 24px); padding: 0; border: 1px solid var(--line);
+    border-radius: 14px; background: var(--panel); color: var(--text); box-shadow: var(--shadow); overflow: hidden; }
+  dialog.ncdlg::backdrop { background: #0007; }
+  .ncdlg form { display: flex; flex-direction: column; max-height: calc(100vh - 26px); }
+  .ncdlg .nchd { display: flex; align-items: center; justify-content: space-between; padding: 12px 14px 10px; border-bottom: 1px solid var(--line); }
+  .ncdlg .nchd h2 { margin: 0; font-size: 15px; font-weight: 650; }
+  .ncdlg .ncbody { padding: 12px 14px; display: grid; gap: 10px; overflow-y: auto; }
+  .ncdlg .ncfld { display: grid; gap: 4px; font-size: 12px; color: var(--dim); font-weight: 600; }
+  .ncdlg :is(input[type=text], input[type=search], textarea), .madd :is(input[type=text], input[type=search], input[type=number], select) {
+    font: inherit; font-weight: 400; font-size: 13px; color: var(--text); background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px; width: 100%; }
+  .ncdlg :is(input, textarea):focus, .madd :is(input, select):focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+  .ncdlg textarea { resize: vertical; min-height: 48px; }
+  .ncpick { display: grid; gap: 6px; }
+  .ncpick-row { display: flex; gap: 6px; align-items: center; }
+  .ncpick-row input { flex: 1; min-width: 0; }
+  .ncsub { border: 1px solid var(--line); background: var(--panel); color: var(--dim); border-radius: 8px; padding: 5px 9px; font-size: 12px; cursor: pointer; white-space: nowrap; }
+  .ncsub:hover { color: var(--accent); border-color: var(--accent); }
+  .ncsub:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .ncchips { display: flex; flex-wrap: wrap; gap: 5px; min-height: 4px; }
+  .ncchips:empty { display: none; }
+  .ncchip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 2px 6px 2px 9px; font-size: 12px; border-radius: 99px;
+    background: var(--accent-soft); color: var(--text); border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent); }
+  .ncchip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
+  .ncchip button { border: 0; background: none; color: var(--dim); cursor: pointer; padding: 0 2px; font-size: 13px; line-height: 1; border-radius: 50%; }
+  .ncchip button:hover { color: var(--hot); }
+  .ncres, .ncimp-list { max-height: 156px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 3px; display: grid; gap: 1px; }
+  .ncres[hidden], .ncimp[hidden] { display: none; }
+  .ncitem { border: 0; background: transparent; text-align: left; padding: 5px 8px; border-radius: 6px; cursor: pointer; display: grid; gap: 1px; width: 100%; }
+  .ncitem:hover, .ncitem:focus-visible { background: var(--accent-soft); outline: none; }
+  .ncitem strong { font-size: 12.5px; font-weight: 550; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ncitem small { font-size: 11px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ncimp { display: grid; gap: 5px; padding: 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel-2); }
+  .ncimp-hd { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--dim); font-weight: 600; }
+  .ncnote { font-size: 11.5px; color: var(--dim); padding: 4px 6px; }
+  .ncerr { font-size: 12px; color: var(--hot); min-height: 0; }
+  .ncerr:empty { display: none; }
+  .ncfoot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); background: var(--panel-2); }
+  .ncgo { border: 1px solid var(--accent); background: var(--accent); color: #fff; border-radius: 8px; padding: 5px 12px; font-size: 12.5px; font-weight: 550; cursor: pointer; }
+  .ncgo:disabled { opacity: .45; cursor: default; }
+  .ncgo:hover:enabled { filter: brightness(1.06); }
+  .ncgo:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  /* In-chat rename & member management (chat.html, group chats only). */
+  #rename-btn { flex: none; border: 0; background: transparent; color: var(--dim); width: 24px; height: 24px; padding: 0; border-radius: 6px; cursor: pointer; font-size: 13px; display: grid; place-items: center; }
+  #rename-btn[hidden] { display: none; }
+  #rename-btn:hover { background: var(--panel-2); color: var(--accent); }
+  #rename-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #rename-form { display: flex; align-items: center; gap: 4px; flex: 0 1 280px; min-width: 120px; }
+  #rename-form[hidden] { display: none; }
+  #rename-input { flex: 1; min-width: 0; font: inherit; font-size: 14px; font-weight: 600; color: var(--text); background: var(--panel-2);
+    border: 1px solid var(--accent); border-radius: 8px; padding: 2px 8px; }
+  #mpop.manage { width: min(320px, calc(100vw - 16px)); max-width: calc(100vw - 16px); max-height: min(75vh, 480px); }
+  #mpop .mrm { margin-left: auto; flex: none; border: 0; background: transparent; color: var(--faint); width: 20px; height: 20px; border-radius: 5px; cursor: pointer; font-size: 14px; line-height: 18px; padding: 0; }
+  #mpop .mrm:hover { background: var(--panel-2); color: var(--hot); }
+  #mpop .mconf { margin: 2px 6px 4px; padding: 6px 8px; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--line); display: grid; gap: 5px; font-size: 12px; }
+  #mpop .mconf .mconf-acts { display: flex; gap: 6px; align-items: center; }
+  #mpop .mconf .mdanger { border: 1px solid var(--hot); background: var(--hot); color: #fff; border-radius: 6px; padding: 2px 8px; font-size: 11.5px; cursor: pointer; }
+  #mpop .mconf small { font-size: 11px; color: var(--dim); }
+  #mpop .msep { margin: 6px 4px; border-top: 1px solid var(--line); }
+  #mpop .madd { padding: 4px 6px 6px; display: grid; gap: 6px; }
+  #mpop .mhist { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--dim); }
+  #mpop .mhist select { flex: 1; width: auto; padding: 4px 6px; font-size: 12px; }
+  #mpop .mhist input[type=number] { width: 58px; padding: 4px 6px; font-size: 12px; }
+  #mpop .madd-foot { display: flex; justify-content: flex-end; gap: 6px; align-items: center; }

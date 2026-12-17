@@ -103,6 +103,21 @@ class NameStore:
         with self._lock:
             return self._get(set(mris))
 
+    def list_named_ranked(self) -> list[tuple[str, str, int, int]]:
+        """All stored (mri, name, rank, seen_at) rows with a non-empty name, best rank and newest first."""
+        with self._lock:
+            return [
+                (m, n, r, s)
+                for m, n, r, s in self._db.execute(
+                    "SELECT mri, name, rank, seen_at FROM names WHERE name != ''"
+                    " ORDER BY rank DESC, seen_at DESC"
+                )
+            ]
+
+    def list_named(self) -> list[tuple[str, str]]:
+        """All stored (mri, name) pairs with a non-empty name, highest rank and newest first."""
+        return [(m, n) for m, n, _, _ in self.list_named_ranked()]
+
     def _get(self, mris: set[str]) -> dict[str, Row]:
         if not mris:
             return {}

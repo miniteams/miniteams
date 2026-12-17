@@ -72,11 +72,25 @@ from .chat_verbs import (
     reply,
     stuck_archive_threads,
 )
-from .chats import fetch_conversations, is_meeting, is_private, last_activity
+from .chats import chat_kind, fetch_conversations, is_meeting, is_private, last_activity
 from .config import Settings, write_private
-from .directory import Directory, roster_label, sender_name
+from .directory import Directory, is_person, roster_label, sender_name
 from .dump import fetch_history
 from .emojis import EmojiCache, TeamsArt
+from .group_chat import (
+    add_members,
+    clean_topic,
+    create_group_chat,
+    fetch_thread_roster,
+    filter_roster,
+    parse_history,
+    parse_thread_ref,
+    remove_member,
+    rename_chat,
+    require_group_chat,
+    search_people,
+    validate_person_mris,
+)
 from .http import failure
 from .images import MAX_IMAGE_BYTES
 from .messages import (
@@ -805,9 +819,11 @@ class Board:
         data_dir: Path | None = None,
         seed_stamp: tuple[int, ...] = _NO_INDEX,
         cards: CardRefresher | None = None,
+        substrate_token: Callable[[], str | None] | None = None,
     ) -> None:
         self.rows = rows
         self.directory = directory
+        self._substrate_token = substrate_token
         self.me = me  # own MRI: what a mention has to name
         self.me_name = directory.known_name(me) if directory and me else ""  # stamped on sends, highlighted
         self.reactions = reactions
@@ -871,6 +887,12 @@ class Board:
             "mute": self._on_mute,
             "unmute": self._on_unmute,
             "pref": self._on_pref,
+            "people_search": self._on_people_search,
+            "chat_roster": self._on_chat_roster,
+            "chat_create": self._on_chat_create,
+            "chat_add_members": self._on_chat_add_members,
+            "chat_remove_member": self._on_chat_remove_member,
+            "chat_rename": self._on_chat_rename,
             **self._section_handlers(),
         }
         board_last: dict[str, Handler] = {
@@ -889,6 +911,7 @@ class Board:
             "authors": lambda value: isinstance(value, list),
             "setpresence": lambda value: True,  # a bad value gets a refusal, not silence
             "pref": lambda value: True,  # unknown key or bad value gets a refusal, not silence
+            "chat_create": lambda value: isinstance(value, dict),
         }
         self._accepts |= dict.fromkeys(ANY_VALUE, lambda value: True)
         self._seen: dict[str, str] = _load_seen(seen_path)
@@ -968,7 +991,7 @@ class Board:
                 live["muted"] = row["muted"]  # a new message carries no mute: the snapshot's stands
                 continue  # the stream already knows better than the listing did
             self._seeded_provisional.discard(thread_id)
-            row["typing"] = live["typing"] if live else []
+            row["typing"] = live.get("typing", []) if live else []
             row["seen_at"] = self._seen.get(thread_id)
             row.setdefault("mention", None)
             if thread_id in dm_raw:
@@ -1080,9 +1103,11 @@ class Board:
             with contextlib.suppress(ArchiveUnavailable):  # the page shows the id rather than nothing
                 label = await io("label", index_label, self.data_dir, thread_id)
         # `opener` tells the page whether Open in Teams goes through the server or its own new tab.
+        kind = chat_kind(thread_id)
         frame: dict[str, Any] = {
             "follow": thread_id,
             "ok": True,
+            "kind": kind,
             "label": label or thread_id,
             "opener": self.opener is not None,
             "page": page_version("chat.html"),  # an open tab reloads when chat.html changed
@@ -1095,7 +1120,7 @@ class Board:
             ],
         }
         # Spec 022: the members popover opens on the label's count only (none on a 1:1, a channel's would
-        # be its whole team); a roster to fetch comes later in its own frame, the socket loop never waits.
+        # be its whole team); unnamed group chats fetch their roster on demand when #mpop opens (spec 048).
         if not in_scope(thread_id) or not _COUNT_RE.search(frame["label"]):
             frame["people"] = None
         elif (roster := await self.chat.roster_now(thread_id)) is not None:
@@ -1924,6 +1949,289 @@ class Board:
             self._forcing = False
         return {"setpresence": value, "ok": not error, **({"error": error} if error else {})}
 
+    def _get_substrate_token(self) -> str | None:
+        if self._substrate_token is None:
+            return None
+        try:
+            return self._substrate_token()
+        except Exception:  # noqa: BLE001 — degrade gracefully to local names.db
+            return None
+
+    async def _refresh_group_chat(
+        self, thread_id: str, *, removed_self: bool = False, fallback_topic: str | None = None
+    ) -> str:
+        """Invalidate cached thread info, update board row/label, and notify followers of `thread_id`."""
+        current = str(self.rows.get(thread_id, {}).get("label") or "")
+        if self.directory is None:
+            return current or thread_id
+        self.directory.forget(thread_id)
+        if removed_self:
+            self.rows.pop(thread_id, None)
+            self.broadcast()
+            return thread_id
+        fresh = await self.directory.label(thread_id)
+        if fresh == thread_id:
+            # Transient fetch failure: preserve existing count/label instead of overwriting with raw id.
+            if fallback_topic:
+                count_match = _COUNT_RE.search(current)
+                fresh = f"{fallback_topic}{count_match.group(0)}" if count_match else fallback_topic
+            else:
+                fresh = current
+        if fresh and fresh != thread_id:
+            if row := self.rows.get(thread_id):
+                row["label"] = fresh
+            self.broadcast()
+        roster = await self.chat.roster_now(thread_id)
+        followers = [ws for ws, (tid, _) in list(self._follows.items()) if tid == thread_id]
+        for ws in followers:
+            if fresh and fresh != thread_id:
+                await reply(ws, {"chat_label": thread_id, "label": fresh})
+            if roster is not None:
+                await reply(ws, {"members": thread_id, **roster})
+        return fresh or current or thread_id
+
+    async def _on_people_search(self, ws: ServerConnection, verb: dict[str, Any]) -> None:
+        query = verb["people_search"]
+        head = {"people_search": query}
+        if self.directory is None:
+            await reply(ws, {**head, "items": []})
+            return
+        self.chat.background(answer(ws, head, self._do_people_search(query)))
+
+    async def _do_people_search(self, query: str) -> dict[str, Any]:
+        assert self.directory is not None
+        sub_tok = await asyncio.to_thread(self._get_substrate_token)
+        items = await asyncio.to_thread(
+            search_people,
+            self.directory.settings,
+            query,
+            substrate_token=sub_tok,
+            directory=self.directory,
+            limit=12,
+        )
+        annotated = [{**p, "me": is_me(p["mri"], self.me)} for p in items]
+        return {"people_search": query, "items": annotated}
+
+    async def _on_chat_roster(self, ws: ServerConnection, verb: dict[str, Any]) -> None:
+        raw_tid = verb["chat_roster"]
+        head = {"chat_roster": raw_tid}
+        if self.directory is None:
+            await reply(ws, {**head, "error": "directory unavailable"})
+            return
+        self.chat.background(answer(ws, head, self._do_chat_roster(raw_tid)))
+
+    async def _do_chat_roster(self, raw_tid: str) -> dict[str, Any]:
+        assert self.directory is not None
+        try:
+            tid = parse_thread_ref(raw_tid)
+        except ValueError as exc:
+            return {"chat_roster": raw_tid, "error": str(exc)}
+        info = await self.directory.thread(tid)
+        if info is not None:
+            members = [
+                {"mri": str(m["mri"]), "name": str(m["name"] or ""), "me": is_me(str(m["mri"]), self.me)}
+                for m in info["members"]
+                if is_person(str(m.get("mri") or ""))
+            ]
+            return {"chat_roster": raw_tid, "members": members}
+        try:
+            fetched = await asyncio.to_thread(
+                fetch_thread_roster,
+                self.directory.settings,
+                self.directory.skype_token,
+                tid,
+                directory=self.directory,
+            )
+        except (ValueError, RuntimeError) as exc:
+            return {"chat_roster": raw_tid, "error": str(exc)}
+        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            return {"chat_roster": raw_tid, "error": failure(exc)}
+        members = [{**m, "me": is_me(m["mri"], self.me)} for m in fetched]
+        return {"chat_roster": raw_tid, "members": members}
+
+    async def _on_chat_create(self, ws: ServerConnection, verb: dict[str, Any]) -> None:
+        spec = verb["chat_create"]
+        head: dict[str, Any] = {"chat_create": True}
+        if self.directory is None or not self.me:
+            await reply(ws, {**head, "ok": False, "error": "chat service unavailable"})
+            return
+        self.chat.background(answer(ws, head, self._do_chat_create(spec)))
+
+    async def _do_chat_create(self, spec: dict[str, Any]) -> dict[str, Any]:
+        assert self.directory is not None
+        raw_members = spec.get("members")
+        if not isinstance(raw_members, list) or not all(isinstance(m, str) for m in raw_members):
+            return {"chat_create": True, "ok": False, "error": "members must be a list of person MRIs"}
+        raw_topic = spec.get("topic")
+        if raw_topic is not None and not isinstance(raw_topic, str):
+            return {"chat_create": True, "ok": False, "error": "topic must be text"}
+        raw_message = spec.get("message")
+        if raw_message is not None and not isinstance(raw_message, str):
+            return {"chat_create": True, "ok": False, "error": "message must be text"}
+        try:
+            topic = clean_topic(raw_topic, required=False)
+            tid = await asyncio.to_thread(
+                create_group_chat,
+                self.directory.settings,
+                self.directory.skype_token,
+                self.me,
+                raw_members,
+                topic=topic,
+                message=raw_message,
+                display_name=self.me_name,
+            )
+        except (ValueError, RuntimeError) as exc:
+            return {"chat_create": True, "ok": False, "error": str(exc)}
+        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            return {"chat_create": True, "ok": False, "error": failure(exc)}
+
+        self.directory.forget(tid)
+        label = await self.directory.label(tid)
+        if label == tid and topic:
+            count = len({m for m in raw_members if m != self.me}) + 1
+            label = f"{topic} · {count}p"
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        self.rows[tid] = {
+            "id": tid,
+            "label": label,
+            "kind": "group",
+            "last_activity": now_iso,
+            "last_id": "",
+            "read_id": "",
+            "sender": self.me_name if raw_message and raw_message.strip() else "",
+            "text": raw_message.strip()[:120] if raw_message and raw_message.strip() else "",
+            "typing": [],
+            "unread": False,
+            "muted": False,
+            "mention": None,
+            "seen_at": None,
+        }
+        self._live_threads.add(tid)
+        self.broadcast()
+        return {"chat_create": True, "ok": True, "thread_id": tid, "label": label}
+
+    async def _on_chat_add_members(self, ws: ServerConnection, verb: dict[str, Any]) -> None:
+        raw_tid = verb["chat_add_members"]
+        head = {"chat_add_members": raw_tid}
+        if self.directory is None:
+            await reply(ws, {**head, "ok": False, "error": "chat service unavailable"})
+            return
+        self.chat.background(answer(ws, head, self._do_chat_add_members(raw_tid, verb)))
+
+    async def _do_chat_add_members(self, raw_tid: str, verb: dict[str, Any]) -> dict[str, Any]:
+        assert self.directory is not None
+        raw_members = verb.get("members")
+        if (
+            not isinstance(raw_members, list)
+            or not raw_members
+            or not all(isinstance(m, str) for m in raw_members)
+        ):
+            return {
+                "chat_add_members": raw_tid,
+                "ok": False,
+                "error": "members must be a non-empty list of MRIs",
+            }
+        history = verb.get("history", "all")
+        if not isinstance(history, str):
+            return {"chat_add_members": raw_tid, "ok": False, "error": "invalid history option"}
+        history_days = verb.get("history_days")
+        try:
+            tid = require_group_chat(raw_tid)
+            share_ms, history_label = parse_history(history, days=history_days)
+            clean_mris = validate_person_mris(raw_members)
+            existing = await asyncio.to_thread(
+                fetch_thread_roster,
+                self.directory.settings,
+                self.directory.skype_token,
+                tid,
+                directory=self.directory,
+            )
+            existing_mris = {m["mri"] for m in existing}
+            kept, skipped, _ = filter_roster(
+                [{"mri": m, "name": ""} for m in clean_mris], skip_mris=existing_mris
+            )
+            if kept:
+                await asyncio.to_thread(
+                    add_members,
+                    self.directory.settings,
+                    self.directory.skype_token,
+                    tid,
+                    [m["mri"] for m in kept],
+                    share_history_time=share_ms,
+                )
+        except (ValueError, RuntimeError) as exc:
+            return {"chat_add_members": raw_tid, "ok": False, "error": str(exc)}
+        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            return {"chat_add_members": raw_tid, "ok": False, "error": failure(exc)}
+        label = await self._refresh_group_chat(tid)
+        return {
+            "chat_add_members": raw_tid,
+            "ok": True,
+            "added": [m["mri"] for m in kept],
+            "skipped": [m["mri"] for m in skipped],
+            "history": history_label,
+            "label": label,
+        }
+
+    async def _on_chat_remove_member(self, ws: ServerConnection, verb: dict[str, Any]) -> None:
+        raw_tid = verb["chat_remove_member"]
+        head = {"chat_remove_member": raw_tid}
+        if self.directory is None:
+            await reply(ws, {**head, "ok": False, "error": "chat service unavailable"})
+            return
+        self.chat.background(answer(ws, head, self._do_chat_remove_member(raw_tid, verb.get("mri"))))
+
+    async def _do_chat_remove_member(self, raw_tid: str, mri: Any) -> dict[str, Any]:
+        assert self.directory is not None
+        if not isinstance(mri, str) or not mri.strip():
+            return {"chat_remove_member": raw_tid, "ok": False, "error": "mri is required"}
+        try:
+            tid = require_group_chat(raw_tid)
+            await asyncio.to_thread(
+                remove_member,
+                self.directory.settings,
+                self.directory.skype_token,
+                tid,
+                mri,
+            )
+        except (ValueError, RuntimeError) as exc:
+            return {"chat_remove_member": raw_tid, "ok": False, "error": str(exc)}
+        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            return {"chat_remove_member": raw_tid, "ok": False, "error": failure(exc)}
+        removed_self = is_me(mri, self.me)
+        label = await self._refresh_group_chat(tid, removed_self=removed_self)
+        return {"chat_remove_member": raw_tid, "ok": True, "mri": mri, "self": removed_self, "label": label}
+
+    async def _on_chat_rename(self, ws: ServerConnection, verb: dict[str, Any]) -> None:
+        raw_tid = verb["chat_rename"]
+        head = {"chat_rename": raw_tid}
+        if self.directory is None:
+            await reply(ws, {**head, "ok": False, "error": "chat service unavailable"})
+            return
+        self.chat.background(answer(ws, head, self._do_chat_rename(raw_tid, verb.get("topic"))))
+
+    async def _do_chat_rename(self, raw_tid: str, topic: Any) -> dict[str, Any]:
+        assert self.directory is not None
+        if not isinstance(topic, str):
+            return {"chat_rename": raw_tid, "ok": False, "error": "topic is required"}
+        try:
+            tid = require_group_chat(raw_tid)
+            cleaned = clean_topic(topic, required=True)
+            assert cleaned is not None
+            await asyncio.to_thread(
+                rename_chat,
+                self.directory.settings,
+                self.directory.skype_token,
+                tid,
+                cleaned,
+            )
+        except (ValueError, RuntimeError) as exc:
+            return {"chat_rename": raw_tid, "ok": False, "error": str(exc)}
+        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            return {"chat_rename": raw_tid, "ok": False, "error": failure(exc)}
+        label = await self._refresh_group_chat(tid, fallback_topic=cleaned)
+        return {"chat_rename": raw_tid, "ok": True, "topic": cleaned, "label": label}
+
 
 def parse_open(verb: dict[str, Any]) -> tuple[OpenTarget, str]:
     """`open` verb → (where to open, message to land on); `chat` wins over `web`."""
@@ -2403,6 +2711,7 @@ async def run(
             data_dir=data_dir,
             seed_stamp=stamp,
             cards=card_refresher(settings, data_dir),
+            substrate_token=lambda: token_source(settings).substrate_token(),
         )
         log.info("web_seeded", rows=len(board.rows), seeded=len(seed), limit=cap, me=bool(me))
         cache = open_cache(settings)
