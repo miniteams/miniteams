@@ -1,6 +1,6 @@
 # 048 - Create and manage named private group chats
 
-**Status**: in progress
+**Status**: shipped
 **Requested by**: babs
 **Date**: 2026-12-17
 
@@ -83,17 +83,17 @@ Add native Teams private group chat management across the core library, CLI, MCP
 
 ## Acceptance criteria
 
-- [ ] **AC1** `search_people` returns matching people (`mri`, `name`, `email`, `job_title`) from native Substrate suggestions using the silent FOCI token (`https://substrate.office.com/.default`), notes resolved `(mri, name)` pairs into `names.db`, and falls back to / merges with local `names.db` matches when Substrate is unavailable or returns no hit.
-- [ ] **AC2** Resolving a person by name or email refuses 0 hits or >1 ambiguous hits cleanly (listing candidates) without calling any write endpoint; a raw `8:` MRI is accepted directly.
-- [ ] **AC3** Creating a group chat posts to `/v1/threads` with `threadType: "chat"`, `chatFilesIndexId: "2"`, optional `topic`, creator auto-included and deduplicated, returns the new `thread_id`, and sends the optional first message when requested.
-- [ ] **AC4** Importing members from another conversation (`from_chat`) reads its roster (from a thread ID or `/l/chat/...` link), keeps only human `8:` MRIs (excluding `28:` bots/apps), applies `exclude` filters, deduplicates, and (on `add`) skips members already in the target chat.
-- [ ] **AC5** Adding members posts to `/v1/threads/{id}/members` with `shareHistoryTime` set to `0` for `all` (default), epoch ms of `now - N days` for `days`, and the verified Teams no-history wire value for `none`; non-group targets (1:1, meeting, channel, system) are refused without making a write request.
-- [ ] **AC6** Removing a member deletes `/v1/threads/{id}/members/{mri}` and renaming puts `{"topic": topic}` to `/v1/threads/{id}/properties?name=topic`; both refuse non-group targets and empty topics (for rename) cleanly.
-- [ ] **AC7** CLI commands (`miniteams people`, `chat create`, `chat add`, `chat remove`, `chat rename`) work end-to-end, honour `--dry-run`, `--from-chat`, `--exclude`, `--history`, `--message`, and `--json`, and exit non-zero with a clear stderr message on error.
-- [ ] **AC8** MCP tools (`search_people`, `create_chat`, `add_chat_members`, `remove_chat_member`, `rename_chat`) work end-to-end, enforce `--read-only` on the four write tools, invalidate cached thread info, and return structured JSON results or errors.
-- [ ] **AC9** Web UI: `+` ("New chat") in both `widget.html` and split `chat.html` opens the creation dialog, supports people search, importing/removing chips from an existing chat, topic, and optional first message, and opens the created chat on success.
-- [ ] **AC10** Web UI (`chat.html`): on a private group chat, renaming updates the header and board label live; the members popover allows adding members (via search or import from another chat) with the history-sharing choice (defaulting to All history) and removing a member with confirmation; none of these controls appear on 1:1, meeting, channel, or system threads.
-- [ ] **AC11** Live test-tenant verification: on the test tenant (no real colleagues notified), create a named group chat, verify its topic and roster, add a member with `all`, `days`, and `none` history options (checking the emitted `ThreadActivity/AddMember` `<sharehistorytime>`), import members from an existing chat, rename the chat, remove a member, and clean up the throwaway chat afterwards.
+- [x] **AC1** `search_people` returns matching people (`mri`, `name`, `email`, `job_title`) from native Substrate suggestions using the silent FOCI token (`https://substrate.office.com/.default`), notes resolved `(mri, name)` pairs into `names.db`, and falls back to / merges with local `names.db` matches when Substrate is unavailable or returns no hit.
+- [x] **AC2** Resolving a person by name or email refuses 0 hits or >1 ambiguous hits cleanly (listing candidates) without calling any write endpoint; a raw `8:` MRI is accepted directly.
+- [x] **AC3** Creating a group chat posts to `/v1/threads` with `threadType: "chat"`, `chatFilesIndexId: "2"`, optional `topic`, creator auto-included and deduplicated, returns the new `thread_id`, and sends the optional first message when requested.
+- [x] **AC4** Importing members from another conversation (`from_chat`) reads its roster (from a thread ID or `/l/chat/...` link), keeps only human `8:` MRIs (excluding `28:` bots/apps), applies `exclude` filters, deduplicates, and (on `add`) skips members already in the target chat.
+- [x] **AC5** Adding members posts to `/v1/threads/{id}/members` with `shareHistoryTime` set to `0` for `all` (default), epoch ms of `now - N days` for `days`, and the verified Teams no-history wire value for `none`; non-group targets (1:1, meeting, channel, system) are refused without making a write request.
+- [x] **AC6** Removing a member deletes `/v1/threads/{id}/members/{mri}` and renaming puts `{"topic": topic}` to `/v1/threads/{id}/properties?name=topic`; both refuse non-group targets and empty topics (for rename) cleanly.
+- [x] **AC7** CLI commands (`miniteams people`, `chat create`, `chat add`, `chat remove`, `chat rename`) work end-to-end, honour `--dry-run`, `--from-chat`, `--exclude`, `--history`, `--message`, and `--json`, and exit non-zero with a clear stderr message on error.
+- [x] **AC8** MCP tools (`search_people`, `create_chat`, `add_chat_members`, `remove_chat_member`, `rename_chat`) work end-to-end, enforce `--read-only` on the four write tools, invalidate cached thread info, and return structured JSON results or errors.
+- [x] **AC9** Web UI: `+` ("New chat") in both `widget.html` and split `chat.html` opens the creation dialog, supports people search, importing/removing chips from an existing chat, topic, and optional first message, and opens the created chat on success.
+- [x] **AC10** Web UI (`chat.html`): on a private group chat, renaming updates the header and board label live; the members popover allows adding members (via search or import from another chat) with the history-sharing choice (defaulting to All history) and removing a member with confirmation; none of these controls appear on 1:1, meeting, channel, or system threads.
+- [x] **AC11** Live test-tenant verification: on the test tenant (no real colleagues notified), create a named group chat, verify its topic and roster, add a member with `all`, `days`, and `none` history options (checking the emitted `ThreadActivity/AddMember` `<sharehistorytime>`), import members from an existing chat, rename the chat, remove a member, and clean up the throwaway chat afterwards.
 
 ## Phases
 
@@ -140,4 +140,4 @@ None. Resolved person names reuse the existing `<config_dir>/names.db` store (`L
 
 ## Logged deviations
 
-- none
+- **Exotic (Phase 3 review)**: `_refresh_group_chat` in `src/miniteams/web.py` returns `fresh or current or thread_id`; on an archived off-board group chat (`current == ""`) where `_fetch_thread` fails immediately after an `add`/`remove`, `m.label` falls back to `thread_id`. Accepted as low-impact exotic edge case.
