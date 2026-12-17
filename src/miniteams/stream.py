@@ -458,11 +458,14 @@ async def _refresh_directory_token(
     directory: Directory,
     lifetime: float,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    on_auth: Callable[[bool], None] | None = None,
 ) -> None:
     """A websocket outlives the ~1h skype token; without this every lookup and re-register 401s after."""
-    delay = lifetime * _TOKEN_REFRESH_RATIO
+    delay = max(_TOKEN_REFRESH_MIN, lifetime * _TOKEN_REFRESH_RATIO)
+    stale = False
     while True:
-        await sleep(max(_TOKEN_REFRESH_MIN, delay))
+        if delay > 0:
+            await sleep(delay)
         try:
             aad = await off_loop(tokens.refresh)
             skype = await off_loop(exchange_skype_token, settings, aad["access_token"])
@@ -470,16 +473,27 @@ async def _refresh_directory_token(
             # Ours may only be stale: a sibling (archive, login) rotates the token on disk, and the
             # session can outlive this by hours, every call 401ing on the token we stopped renewing.
             log.error("directory_token_refresh_waiting", error=str(exc))
-            await _wait_for_login(tokens, exc.stamp, sleep)
-            delay = 0.0
+            waited = await _wait_for_login(
+                tokens, exc.stamp, sleep, on_wait=(lambda: on_auth(False)) if on_auth else None
+            )
+            if waited:
+                stale, delay = False, 0.0
+            else:
+                if stale and on_auth is not None:
+                    on_auth(False)
+                delay = _TOKEN_REFRESH_MIN if stale else 0.0
+                stale = True
             continue
         except Exception as exc:  # noqa: BLE001 — transient (network, authz 5xx): retry after the floor
             log.warning("directory_token_refresh_failed", error=str(exc), error_type=type(exc).__name__)
             delay = _TOKEN_REFRESH_MIN
             continue
+        stale = False
         directory.set_token(skype["skype_token"], str(aad["access_token"]))
+        if on_auth is not None:
+            on_auth(True)
         lifetime = _lifetime(skype)
-        delay = lifetime * _TOKEN_REFRESH_RATIO
+        delay = max(_TOKEN_REFRESH_MIN, lifetime * _TOKEN_REFRESH_RATIO)
         log.info("directory_token_refreshed", expires_in=lifetime)
 
 
@@ -487,11 +501,18 @@ async def _wait_for_login(
     tokens: TokenSource,
     since: tuple[int, int, int],
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-) -> None:
+    on_wait: Callable[[], None] | None = None,
+) -> bool:
     """Return once another process (`miniteams login`, a sibling's refresh) has written the token cache
     since the version `since` names, including a write that landed during the failed refresh."""
+    waited = False
     while not tokens.written_since(since):
+        if not waited:
+            waited = True
+            if on_wait is not None:
+                on_wait()
         await sleep(_LOGIN_POLL)
+    return waited
 
 
 async def run_forever(
@@ -542,10 +563,27 @@ async def run_forever(
         except Exception as exc:  # noqa: BLE001 — a page note must not stop the session loop
             log.warning("link_hook_failed", error=str(exc), error_type=type(exc).__name__)
 
+    auth_waiting = False
+    session_up = False
+
     async def alive() -> None:
-        link("up")  # called once registered, then on every keepalive
+        nonlocal session_up
+        session_up = True
+        if not auth_waiting:
+            link("up")  # called once registered, then on every keepalive
         if on_alive is not None:
             await on_alive()
+
+    def auth_state(ok: bool) -> None:
+        nonlocal auth_waiting
+        if ok:
+            if auth_waiting:
+                auth_waiting = False
+                if session_up:
+                    link("up")
+        elif not auth_waiting:
+            auth_waiting = True
+            link("login")
 
     backoff = 1.0
     while True:
@@ -563,7 +601,7 @@ async def run_forever(
             session_id = await off_loop(handshake, settings, info, skype_token, epid)
             connected_at = time.monotonic()
             refresher = asyncio.create_task(
-                _refresh_directory_token(settings, tokens, directory, _lifetime(skype))
+                _refresh_directory_token(settings, tokens, directory, _lifetime(skype), on_auth=auth_state)
             )
             try:
                 await TrouterClient(
@@ -587,6 +625,8 @@ async def run_forever(
                 ).run()
             finally:
                 refresher.cancel()
+                auth_waiting = False
+                session_up = False
         except asyncio.CancelledError:
             raise
         except BrokenPipeError:

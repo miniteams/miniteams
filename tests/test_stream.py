@@ -143,7 +143,8 @@ async def test_dead_refresh_token_waits_for_a_sibling_write_then_renews(
     settings: Settings, directory: Directory, monkeypatch
 ) -> None:
     """A refresh token dead in memory but rotated on disk by another process (archive, login) must not
-    stop the renewals: the session would 401 on the stale skype token until restarted."""
+    stop the renewals: the session would 401 on the stale skype token until restarted. When it must wait
+    for a login it signals auth down, renews immediately once the cache changes, and signals auth up."""
     from miniteams.auth import AuthExpired
 
     def dead() -> AuthExpired:
@@ -153,32 +154,50 @@ async def test_dead_refresh_token_waits_for_a_sibling_write_then_renews(
 
     _scripted_exchange(monkeypatch, {"skype_token": "ST2", "expires_in": 3600})
     cases = [
-        # The sibling's write already landed during the failed refresh: no poll, renewed at the floor.
-        (_Tokens(dead(), {"access_token": "A2"}), [3600.0 * 0.8, 60.0]),
-        # Not yet: poll the cache until it does, never calling AAD meanwhile.
+        # The sibling's write already landed during the failed refresh: retry immediately, no auth drop.
+        (_Tokens(dead(), {"access_token": "A2"}), [3600.0 * 0.8], [True]),
+        # Not yet: signal auth down, poll until written, then renew immediately (no 60 s floor wait).
         (
             _Tokens(dead(), {"access_token": "A2"}, changed=[False, False, True]),
-            [3600.0 * 0.8, S._LOGIN_POLL, S._LOGIN_POLL, 60.0],
+            [3600.0 * 0.8, S._LOGIN_POLL, S._LOGIN_POLL],
+            [False, True],
         ),
-        # Still dead after the write (a login elsewhere is pending): waits again, no hot loop.
+        # Still dead after an already-written retry: signal auth down and back off to the floor (no hot loop).
         (
             _Tokens(dead(), dead(), {"access_token": "A2"}),
-            [3600.0 * 0.8, 60.0, 60.0],
+            [3600.0 * 0.8, 60.0],
+            [False, True],
+        ),
+        # Sibling wrote a still-dead cache while waiting, then a real login lands: stays down, polls again.
+        (
+            _Tokens(dead(), dead(), {"access_token": "A2"}, changed=[False, True, False, True]),
+            [3600.0 * 0.8, S._LOGIN_POLL, S._LOGIN_POLL],
+            [False, False, True],
         ),
     ]
     sleeps: list[float] = []
+    auth_events: list[bool] = []
 
     async def fake_sleep(delay: float) -> None:
         sleeps.append(delay)
         if directory.skype_token == "ST2":
             raise asyncio.CancelledError  # renewed: the next wait is the regular one
 
-    for tokens, expected in cases:
+    for tokens, expected, expected_auth in cases:
         directory.set_token("ST1", "A1")
         sleeps.clear()
+        auth_events.clear()
         with pytest.raises(asyncio.CancelledError):
-            await S._refresh_directory_token(settings, tokens, directory, 3600.0, sleep=fake_sleep)  # type: ignore[arg-type]
+            await S._refresh_directory_token(
+                settings,
+                tokens,  # type: ignore[arg-type]
+                directory,
+                3600.0,
+                sleep=fake_sleep,
+                on_auth=auth_events.append,
+            )
         assert sleeps[:-1] == expected and (directory.skype_token, directory.bearer) == ("ST2", "A2")
+        assert auth_events == expected_auth
         assert set(tokens.since) == {(7, 7, 7)}  # waits on the version the refresh failed on
 
 
@@ -436,6 +455,141 @@ async def test_run_forever_reports_the_teams_link(
     with pytest.raises(asyncio.CancelledError):
         await S.run_forever(settings, directory=directory, wait_for_login=True, on_link=states.append)
     assert states == ["up", "up", "down", "down", "login", "up", "up", "down"]
+
+
+async def test_mid_session_auth_expired_signals_login_across_keepalives_until_relogin(
+    settings: Settings, directory: Directory, monkeypatch
+) -> None:
+    """When the refresh token dies while the Trouter socket stays open, on_link reports 'login',
+    keepalive pings do not overwrite it with 'up' (while on_alive still runs), and a cache rewrite
+    restores 'up' immediately without waiting for the 60 s refresh floor."""
+    from miniteams.auth import AuthExpired
+
+    logged_in = asyncio.Event()
+    alive_hits = 0
+
+    class _DynamicTokens(_Tokens):
+        def written_since(self, stamp: Any) -> bool:
+            self.since.append(stamp)
+            return logged_in.is_set()
+
+    expired = AuthExpired("dead")
+    expired.stamp = (9, 9, 9)
+    tokens = _DynamicTokens(
+        {"access_token": "A1", "id_token": "I1"},
+        expired,
+        {"access_token": "A2", "id_token": "I2"},
+    )
+    monkeypatch.setattr(S, "token_source", lambda _s: tokens)
+    _scripted_exchange(
+        monkeypatch,
+        {"skype_token": "ST1", "expires_in": 0.01},
+        {"skype_token": "ST2", "expires_in": 3600},
+        asyncio.CancelledError(),
+    )
+    monkeypatch.setattr(S, "_TOKEN_REFRESH_MIN", 0.0)
+    monkeypatch.setattr(S, "_LOGIN_POLL", 0.005)
+    monkeypatch.setattr(S, "force_blocking_stdout", lambda: None)
+    monkeypatch.setattr(S, "get_or_create_epid", lambda *_a: "epid")
+    monkeypatch.setattr(S, "trouter_info", lambda *_a: {})
+    monkeypatch.setattr(S, "handshake", lambda *_a: "sid")
+
+    states: list[str] = []
+
+    async def on_alive() -> None:
+        nonlocal alive_hits
+        alive_hits += 1
+
+    class _Client:
+        def __init__(self, *_a: Any, on_alive: Any, **_kw: Any) -> None:
+            self.alive = on_alive
+
+        async def run(self) -> None:
+            await self.alive()  # connected → "up"
+            while "login" not in states:
+                await asyncio.sleep(0.005)
+            await self.alive()  # keepalive while waiting for login: must NOT emit "up"
+            assert states[-1] == "login"
+            logged_in.set()
+            while directory.skype_token != "ST2":
+                await asyncio.sleep(0.005)
+            assert states[-1] == "up"
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(S, "TrouterClient", _Client)
+    with pytest.raises(asyncio.CancelledError):
+        async with asyncio.timeout(2):
+            await S.run_forever(
+                settings,
+                directory=directory,
+                wait_for_login=True,
+                on_alive=on_alive,
+                on_link=states.append,
+            )
+    assert states == ["up", "login", "up"]
+    assert alive_hits == 2
+
+
+async def test_mid_session_auth_expired_resets_when_socket_drops_before_relogin(
+    settings: Settings, directory: Directory, monkeypatch
+) -> None:
+    """If the Trouter socket drops while the refresher is waiting on AuthExpired, the next session
+    after login starts clean and reports 'up' on connect."""
+    from miniteams.auth import AuthExpired
+
+    logged_in = asyncio.Event()
+
+    class _DynamicTokens(_Tokens):
+        def written_since(self, stamp: Any) -> bool:
+            self.since.append(stamp)
+            return logged_in.is_set()
+
+    expired = AuthExpired("dead")
+    expired.stamp = (9, 9, 9)
+    tokens = _DynamicTokens(
+        {"access_token": "A1", "id_token": "I1"},
+        expired,
+        {"access_token": "A2", "id_token": "I2"},
+    )
+    monkeypatch.setattr(S, "token_source", lambda _s: tokens)
+    _scripted_exchange(
+        monkeypatch,
+        {"skype_token": "ST1", "expires_in": 0.01},
+        {"skype_token": "ST2", "expires_in": 3600},
+    )
+    monkeypatch.setattr(S, "_TOKEN_REFRESH_MIN", 0.0)
+    monkeypatch.setattr(S, "_LOGIN_POLL", 0.005)
+    monkeypatch.setattr(S, "force_blocking_stdout", lambda: None)
+    monkeypatch.setattr(S, "get_or_create_epid", lambda *_a: "epid")
+    monkeypatch.setattr(S, "trouter_info", lambda *_a: {})
+    monkeypatch.setattr(S, "handshake", lambda *_a: "sid")
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(S.asyncio, "sleep", lambda _d: real_sleep(0))
+
+    states: list[str] = []
+    session = 0
+
+    class _Client:
+        def __init__(self, *_a: Any, on_alive: Any, **_kw: Any) -> None:
+            self.alive = on_alive
+
+        async def run(self) -> None:
+            nonlocal session
+            session += 1
+            await self.alive()
+            if session == 1:
+                while "login" not in states:
+                    await real_sleep(0.005)
+                logged_in.set()
+                return  # drop socket while refresher was waiting
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(S, "TrouterClient", _Client)
+    with pytest.raises(asyncio.CancelledError):
+        async with asyncio.timeout(2):
+            await S.run_forever(settings, directory=directory, wait_for_login=True, on_link=states.append)
+    assert states == ["up", "login", "down", "up"]
 
 
 async def test_a_failing_link_hook_does_not_stop_the_loop(
