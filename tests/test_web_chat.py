@@ -1964,6 +1964,7 @@ async def test_chat_socket_never_receives_the_board(board: W.Board, settings: Se
             "follow": T,
             "ok": True,
             "label": "Chat",  # archived, not seeded: the index names it
+            "kind": "group",  # spec 048: thread kind for group chat controls
             "opener": False,
             "page": W.page_version("chat.html"),
             "read_only": False,
@@ -3857,6 +3858,13 @@ def test_the_board_takes_every_chat_verb_from_chat_verbs(board: W.Board) -> None
         "mute",
         "unmute",
         "pref",  # spec 047: persisted server-side board preferences
+        # spec 048: group chat management & people lookup
+        "people_search",
+        "chat_roster",
+        "chat_create",
+        "chat_add_members",
+        "chat_remove_member",
+        "chat_rename",
         # spec 026: chat sections
         *(f"section_{v}" for v in ("new", "rename", "order", "move", "delete", "file", "chat_move")),
         *chat,

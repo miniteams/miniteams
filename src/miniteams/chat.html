@@ -56,8 +56,9 @@
   #grip:hover::after, #grip:focus-visible::after, body.resizing #grip::after { background: var(--accent); }
   body.resizing { user-select: none; cursor: col-resize; }
   @media (width > 700px) { body.side-off #side, body.side-off #grip { display: none; } }
-  #side .bar { flex: none; height: var(--bar-h); display: flex; align-items: center; padding: 0 8px; border-bottom: 1px solid var(--line); position: relative; }
-  #side .bar > #mode { flex: none; margin-right: 6px; }
+  #side .bar { flex: none; height: var(--bar-h); display: flex; align-items: center; gap: 6px; padding: 0 8px; border-bottom: 1px solid var(--line); position: relative; }
+  #side .bar > #mode { flex: none; }
+  #side .fbox { flex: 1; min-width: 0; position: relative; display: flex; align-items: center; }
   #side .tabs { flex: none; padding: 6px 8px 4px; position: relative; }
   .seg { display: flex; background: var(--panel-2); border-radius: 10px; padding: 3px; gap: 2px; }
   .seg button { flex: 1 1 auto; border: 0; background: transparent; padding: 3px 4px; white-space: nowrap; border-radius: 8px; cursor: pointer; color: var(--dim); font-size: 12px; }
@@ -75,7 +76,7 @@
   #filter { flex: 1; min-width: 0; font: inherit; font-size: 12.5px; color: inherit; background: var(--panel-2); border: 0; border-radius: 10px;
     padding: 5px 26px 5px 9px; outline: none; }
   #filter::-webkit-search-cancel-button { display: none; }
-  #clear { position: absolute; right: 12px; border: 0; background: transparent; color: var(--dim); border-radius: 6px; width: 20px; height: 20px;
+  #clear { position: absolute; right: 4px; border: 0; background: transparent; color: var(--dim); border-radius: 6px; width: 20px; height: 20px;
     padding: 0; line-height: 20px; cursor: pointer; }
   #clear[hidden] { display: none; }
   #clear:hover { color: var(--text); background: var(--line); }
@@ -123,7 +124,8 @@
       background: color-mix(in srgb, var(--bg) 60%, transparent); }
   }
   h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
-  #label { flex: 1 1 auto; min-width: 6em; }
+  .titlebox { flex: 1 1 auto; min-width: 6em; display: flex; align-items: center; gap: 4px; }
+  #label { flex: 0 1 auto; min-width: 0; }
   #members { color: var(--faint); font-size: 12.5px; white-space: nowrap; border-radius: 4px; }
   #members:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   /* Spec 022: the members popover; absolute, so opening it moves neither the header nor the list. */
@@ -325,8 +327,11 @@
 <aside id="side" hidden>
   <div class="bar">
     <div class="seg" id="mode" role="group" aria-label="arrange chats" hidden></div>
-    <input id="filter" type="search" placeholder="filter · Ctrl+K" autocomplete="off" spellcheck="false" aria-label="filter chats by name">
-    <button id="clear" title="clear the filter" aria-label="clear the filter" hidden>×</button>
+    <div class="fbox">
+      <input id="filter" type="search" placeholder="filter · Ctrl+K" autocomplete="off" spellcheck="false" aria-label="filter chats by name">
+      <button id="clear" title="clear the filter" aria-label="clear the filter" hidden>×</button>
+    </div>
+    <button id="newchat" class="icbtn" title="New chat" aria-label="New chat">+</button>
   </div>
   <div class="tabs">
     <div class="seg" id="tabs"></div>
@@ -340,7 +345,13 @@
 <header>
   <button id="menu" class="btn" title="chats" aria-label="chats" aria-controls="side">☰</button>
   <a id="back" href="/?nav=chat" title="back to the chat list">◀</a>
-  <h1 id="label" class="truncate">…</h1>
+  <div class="titlebox">
+    <h1 id="label" class="truncate">…</h1>
+    <button id="rename-btn" title="Rename group chat" aria-label="Rename group chat" hidden>✎</button>
+    <form id="rename-form" hidden>
+      <input id="rename-input" type="text" maxlength="250" aria-label="New group chat name">
+    </form>
+  </div>
   <span id="members" role="button" aria-expanded="false" aria-controls="mpop" tabindex="0" hidden></span>
   <div id="mpop" role="region" aria-label="chat members" tabindex="0" hidden></div>
   <div id="own"></div>
@@ -381,7 +392,7 @@
 </div>
 <script>
 (() => {
-  // ui.js defines store keep q pref el hue initials wsUrl signIn dial backoff isSeen mentioned kind rowTitle ago foldText filters named marked mentionLine preview likeTitle focusIn itemKey itemOf placeItems rowCache rowActions sectionList linkBanner ownStatus caret firstLine completion insertText formatBar imageQueue sendQueue
+  // ui.js defines store keep q pref el hue initials wsUrl signIn dial backoff isSeen mentioned kind rowTitle ago foldText filters named marked mentionLine preview likeTitle focusIn itemKey itemOf placeItems rowCache rowActions sectionList linkBanner ownStatus caret firstLine completion insertText formatBar imageQueue sendQueue peoplePicker newChatDialog
   /* ui.js */
   let thread = null;
   try { thread = decodeURIComponent(location.pathname.slice("/chat/".length)); } catch (e) {}
@@ -1490,11 +1501,109 @@
     $typing.replaceChildren("✍ ", ...who, (typing.size > 1 ? " are" : " is") + " typing…");
   };
 
-  // Spec 022: the members under "N members", on hover (delayed, the popover hoverable too) or focus.
+  // Spec 022/048: the members under "N members", on hover (delayed, the popover hoverable too) or focus,
+  // with inline member management (add/import/remove) on private group chats (`chatKind === "group"`).
   const $mpop = document.getElementById("mpop"), MEMBERS_SHOWN = 50;
+  const $renameBtn = document.getElementById("rename-btn"),
+        $renameForm = document.getElementById("rename-form"),
+        $renameIn = document.getElementById("rename-input");
   // roster: undefined while the server fetches it (its own `members` frame follows), null when unavailable.
   let roster, rosterTotal = 0, rosterApps = 0, mTimer = 0, dismissed = false;
+  let chatKind = "", mpopPinned = false, mAddOpen = false, mConfirmMri = "", mBusy = false, mErr = "", mpopRosterReq = "";
+  let mHist = "all", mHistDaysVal = "7";
+  let renameBusy = false;
+
+  const isGroup = () => chatKind === "group";
+  const applyLabel = (rawLabel) => {
+    const label = rawLabel || thread, n = label.match(/ · (\d+)p$/);
+    $label.textContent = n ? label.slice(0, n.index) : label;
+    $label.title = thread;
+    const count = n ? Number(n[1]) : (isGroup() && roster ? Math.max(rosterTotal, roster.length) + rosterApps : 0);
+    if (count > 0) { $members.textContent = count + " members"; $members.hidden = false; }
+    else if (isGroup()) { $members.textContent = "members"; $members.hidden = false; }
+    else { $members.textContent = ""; $members.hidden = true; }
+    document.title = $label.textContent + " · miniteams";
+  };
+  const closeRename = (focusBtn = false) => {
+    renameBusy = false;
+    $renameForm.hidden = true;
+    $label.hidden = false;
+    $renameBtn.hidden = !isGroup();
+    if (focusBtn && !$renameBtn.hidden) $renameBtn.focus();
+  };
+  $renameBtn.onclick = () => {
+    if (!isGroup()) return;
+    $label.hidden = true; $renameBtn.hidden = true; $renameForm.hidden = false;
+    $renameIn.value = $label.textContent; $renameIn.disabled = false;
+    $renameIn.focus(); $renameIn.select();
+  };
+  $renameForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const next = $renameIn.value.trim();
+    if (!next || renameBusy) return;
+    renameBusy = true; $renameIn.disabled = true;
+    if (!send({ chat_rename: thread, topic: next })) { closeRename(true); toast("Disconnected — rename failed"); }
+  });
+  $renameIn.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeRename(true); }
+  });
+  $renameIn.addEventListener("blur", () => { if (!renameBusy && !$renameForm.hidden) closeRename(false); });
+
+  let mAddBtn = null, mAddErr = null, mHistSel = null, mHistDays = null;
+  const syncAddBtn = () => {
+    if (!mAddBtn) return;
+    mAddBtn.disabled = mBusy || mAddPicker.size() === 0;
+    mAddBtn.textContent = mBusy ? "Adding…" : "Add";
+  };
+  const mAddPicker = peoplePicker({
+    send,
+    rows: () => rows,
+    excludeMris: () => new Set((roster || []).map((p) => p.mri)),
+    onChange: syncAddBtn,
+    onOpenImport: () => { if (!rows.length) send({ board: true }); },
+    placeholder: "Search name or email…",
+  });
+  const positionMembers = () => {
+    $mpop.style.left = Math.max(0, Math.min($members.offsetLeft, $mpop.parentElement.clientWidth - $mpop.offsetWidth - 8)) + "px";
+  };
+  const buildAddPanel = () => {
+    const box = el("div", "madd");
+    const histRow = el("div", "mhist");
+    mHistSel = el("select"); mHistSel.setAttribute("aria-label", "Share chat history");
+    for (const [v, lbl] of [["all", "All history"], ["days", "Last N days"], ["none", "No history"]]) {
+      const o = el("option", null, lbl); o.value = v; mHistSel.append(o);
+    }
+    mHistSel.value = mHist;
+    mHistDays = el("input"); mHistDays.type = "number"; mHistDays.min = "1"; mHistDays.max = "3650"; mHistDays.value = mHistDaysVal;
+    mHistDays.setAttribute("aria-label", "Number of days of history"); mHistDays.hidden = mHist !== "days";
+    mHistSel.onchange = () => { mHist = mHistSel.value; mHistDays.hidden = mHist !== "days"; };
+    mHistDays.oninput = () => { mHistDaysVal = mHistDays.value; };
+    histRow.append(el("span", null, "History:"), mHistSel, mHistDays);
+    mAddErr = el("div", "ncerr", mErr); mAddErr.setAttribute("role", "status");
+    const foot = el("div", "madd-foot");
+    const cancel = el("button", "ncsub", "Close"); cancel.type = "button";
+    cancel.onclick = () => { mAddOpen = false; mErr = ""; mAddPicker.reset(); mpopPinned = false; paintMembers(); };
+    mAddBtn = el("button", "ncgo", "Add"); mAddBtn.type = "button";
+    mAddBtn.onclick = () => {
+      if (mBusy || mAddPicker.size() === 0) return;
+      const hist = mHistSel.value;
+      const payload = { chat_add_members: thread, members: mAddPicker.mris(), history: hist };
+      if (hist === "days") {
+        const d = Number(mHistDays.value);
+        if (!Number.isInteger(d) || d < 1) { mErr = "Days must be >= 1"; mAddErr.textContent = mErr; return; }
+        payload.history_days = d;
+      }
+      mErr = ""; mAddErr.textContent = ""; mBusy = true; syncAddBtn();
+      if (!send(payload)) { mBusy = false; syncAddBtn(); mErr = "Disconnected"; mAddErr.textContent = mErr; }
+    };
+    syncAddBtn();
+    foot.append(cancel, mAddBtn);
+    box.append(mAddPicker.el, histRow, mAddErr, foot);
+    return box;
+  };
   const paintMembers = () => {
+    const manage = isGroup();
+    $mpop.classList.toggle("manage", manage && (mAddOpen || !!mConfirmMri));
     if (!roster) { $mpop.replaceChildren(el("div", "none", roster === null ? "members unavailable" : "loading members…")); return; }
     const ul = el("ul"), shown = roster.slice(0, MEMBERS_SHOWN);
     for (const p of shown) {  // the server sends them sorted: me first, then by name
@@ -1502,30 +1611,81 @@
       av.style.background = avatarBg(p.mri); av.dataset.pmri = p.mri.toLowerCase();
       const li = el("li");
       li.append(presenceDot(av), Object.assign(el("span", "truncate", name), { dir: "auto" }, name === UNKNOWN ? { title: p.mri } : {}));
+      if (manage) {
+        const rm = el("button", "mrm", "×"); rm.type = "button";
+        rm.title = p.me ? "Leave group chat" : `Remove ${name}`;
+        rm.setAttribute("aria-label", rm.title);
+        rm.onclick = (e) => { e.stopPropagation(); mConfirmMri = p.mri; mErr = ""; mpopPinned = true; paintMembers(); positionMembers(); };
+        li.append(rm);
+      }
       ul.append(li);
+      if (manage && mConfirmMri === p.mri) {
+        const conf = el("div", "mconf");
+        conf.append(el("div", null, p.me ? "Leave this group chat?" : `Remove ${name}?`));
+        const acts = el("div", "mconf-acts");
+        const yes = el("button", "mdanger", p.me ? "Leave" : "Remove"); yes.type = "button"; yes.disabled = mBusy;
+        yes.onclick = (e) => {
+          e.stopPropagation();
+          mBusy = true; mErr = ""; paintMembers();
+          if (!send({ chat_remove_member: thread, mri: p.mri })) { mBusy = false; mErr = "Disconnected"; paintMembers(); }
+        };
+        const no = el("button", "ncsub", "Cancel"); no.type = "button";
+        no.onclick = (e) => { e.stopPropagation(); mConfirmMri = ""; mErr = ""; mpopPinned = mAddOpen; paintMembers(); positionMembers(); };
+        acts.append(yes, no);
+        conf.append(acts, el("small", null, "Past shared history stays readable."));
+        ul.append(conf);
+      }
     }
     const more = Math.max(rosterTotal, roster.length) - shown.length;
+    const nodes = [ul, ...(more > 0 ? [el("div", "none", `… and ${more} more`)] : []),
+      ...(rosterApps > 0 ? [el("div", "none", `+ ${rosterApps} app${rosterApps > 1 ? "s" : ""}`)] : [])];
+    if (manage) {
+      nodes.push(el("div", "msep"));
+      if (mErr && !mAddOpen) nodes.push(el("div", "ncerr", mErr));
+      if (mAddOpen) {
+        nodes.push(buildAddPanel());
+      } else {
+        const wrap = el("div", "madd");
+        const addToggle = el("button", "ncsub", "+ Add people"); addToggle.type = "button";
+        addToggle.onclick = (e) => {
+          e.stopPropagation(); mConfirmMri = ""; mAddOpen = true; mErr = ""; mpopPinned = true;
+          mAddPicker.reset(); paintMembers(); positionMembers(); mAddPicker.searchInput.focus();
+        };
+        wrap.append(addToggle);
+        nodes.push(wrap);
+      }
+    }
     // The label's count includes the bots and apps: the lines add up to it.
-    $mpop.replaceChildren(ul, ...(more > 0 ? [el("div", "none", `… and ${more} more`)] : []),
-      ...(rosterApps > 0 ? [el("div", "none", `+ ${rosterApps} app${rosterApps > 1 ? "s" : ""}`)] : []));
+    $mpop.replaceChildren(...nodes);
+    if (!$mpop.hidden) positionMembers();
   };
   const setRoster = (m) => {
     roster = Array.isArray(m.people) ? m.people.filter((p) => p && typeof p.name === "string" && typeof p.mri === "string") : null;
     rosterTotal = Number.isInteger(m.members_total) ? m.members_total : 0;
     rosterApps = Number.isInteger(m.apps) ? m.apps : 0;
+    if (isGroup() && roster) {
+      const total = Math.max(rosterTotal, roster.length) + rosterApps;
+      if (total > 0) { $members.textContent = total + " members"; $members.hidden = false; }
+    }
     if (!$mpop.hidden) paintMembers();
   };
   const showMembers = (on) => {
     clearTimeout(mTimer);
+    if (!on) { mpopPinned = false; mAddOpen = false; mConfirmMri = ""; mErr = ""; mHist = "all"; mHistDaysVal = "7"; mpopRosterReq = ""; mAddPicker.reset(); }
     if (on === !$mpop.hidden) return;
     $members.setAttribute("aria-expanded", on);
     $mpop.hidden = !on;
     if (!on) return;
+    // Unnamed group chats skip automatic roster fetch on follow; load on demand when the popover opens.
+    if (isGroup() && roster === null && !mpopRosterReq) {
+      roster = undefined; mpopRosterReq = thread;
+      if (!send({ chat_roster: thread })) { mpopRosterReq = ""; roster = null; }
+    }
     paintMembers();
-    $mpop.style.left = Math.max(0, Math.min($members.offsetLeft, $mpop.parentElement.clientWidth - $mpop.offsetWidth - 8)) + "px";
+    positionMembers();
   };
-  // Leaving closes only once neither the pointer nor the focus is on "N members" or the popover.
-  const kept = () => $members.matches(":hover") || $mpop.matches(":hover") || $members === document.activeElement || $mpop.contains(document.activeElement);
+  // Leaving closes only once neither the pointer nor the focus is on "N members" or the popover, and not pinned.
+  const kept = () => mpopPinned || $members.matches(":hover") || $mpop.matches(":hover") || $members === document.activeElement || $mpop.contains(document.activeElement);
   // Dismissed (Escape, a closing click): a pending timer must not reopen it while the focus stays on it.
   const membersSoon = (ms) => { clearTimeout(mTimer); mTimer = setTimeout(() => showMembers(kept() && !dismissed), ms); };
   const toggleMembers = () => { dismissed = !$mpop.hidden; showMembers(!dismissed); };
@@ -1535,6 +1695,11 @@
   $members.onmousedown = (e) => e.preventDefault();  // a click must not leave the focus there: leaving would not close it
   $members.onclick = toggleMembers;
   $members.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleMembers(); } };
+  document.addEventListener("pointerdown", (e) => {
+    if (mpopPinned && !$mpop.hidden && !$mpop.contains(e.target) && e.target !== $members) {
+      dismissed = true; showMembers(false);
+    }
+  });
   // Capture: Escape closes the popover first, before the composer or an editor sees it. Focus inside it
   // goes back to "N members" (its focus handler runs while the popover is still open), not to the body.
   addEventListener("keydown", (e) => {
@@ -1560,12 +1725,10 @@
     document.body.classList.toggle("readonly", readOnly);
     opener = !!m.opener;
     teamsOn(true);
-    const label = m.label || thread, n = label.match(/ · (\d+)p$/);
-    $label.textContent = n ? label.slice(0, n.index) : label;
-    $label.title = thread;
-    $members.textContent = n ? n[1] + " members" : ""; $members.hidden = !n;
+    chatKind = typeof m.kind === "string" ? m.kind : "";
+    closeRename(false);
+    applyLabel(m.label || thread);
     if ("people" in m) setRoster(m);  // absent: the server pushes it in a `members` frame
-    document.title = $label.textContent + " · miniteams";
   };
   const PLACEHOLDER = $reply.placeholder;
 
@@ -1956,6 +2119,8 @@
     // failed, still reaches the desktop client.
     if ("opener" in m) opener = !!m.opener;
     renderRows();
+    mAddPicker.refreshChats();
+    newChat.refreshChats();
   };
   // A chat's whole screen state goes; its draft, quotes and open editors wait in `drafts`.
   const reset = () => {
@@ -1964,7 +2129,7 @@
     typing.clear(); renderTyping();
     $msgs.replaceChildren(); $note.hidden = false; $note.className = ""; $note.textContent = "loading…";
     closeHits(); $find.value = "";
-    teamsOn(false); $members.textContent = ""; $members.hidden = true; roster = undefined; showMembers(false);
+    teamsOn(false); chatKind = ""; mBusy = false; mpopRosterReq = ""; closeRename(false); $members.textContent = ""; $members.hidden = true; roster = undefined; showMembers(false);
     showLatest();
   };
   const switchTo = (id, push) => {
@@ -2099,6 +2264,13 @@
     resetNav("open", back);  // a jump asked before is superseded
     if (at && hist.source === "archive") { hist.aroundAt = at; requestHistory("around", at); } else requestHistory();
   };
+  const newChat = newChatDialog({
+    send,
+    rows: () => rows,
+    onCreated: (id) => switchTo(id, true),
+  });
+  document.getElementById("newchat").onclick = () => newChat.open();
+
   const connect = () => {
     ws = dial("/ws?chat");
     ws.onopen = () => {
@@ -2121,6 +2293,49 @@
         return;
       }
       if ("setpresence" in m) { own.answered(m); return; }
+      if (newChat.onFrame(m)) return;
+      if (mAddOpen && mAddPicker.onFrame(m)) return;
+      if ("chat_roster" in m && mpopRosterReq && m.chat_roster === mpopRosterReq) {
+        mpopRosterReq = "";
+        if (!m.error && Array.isArray(m.members)) setRoster({ people: m.members, members_total: m.members.length, apps: 0 });
+        else setRoster({ people: null });
+        return;
+      }
+      if ("chat_label" in m) { if (m.chat_label === thread) applyLabel(m.label); return; }
+      if ("chat_rename" in m) {
+        if (m.chat_rename !== thread) return;
+        closeRename(false);
+        if (m.ok) applyLabel(m.label || m.topic);
+        else toast(m.error || "Could not rename chat");
+        return;
+      }
+      if ("chat_add_members" in m) {
+        if (m.chat_add_members !== thread) return;
+        mBusy = false;
+        if (m.ok) {
+          mAddOpen = false; mErr = ""; mAddPicker.reset(); mpopPinned = false;
+          if (m.label) applyLabel(m.label);
+          toast(m.added?.length ? `Added ${m.added.length} member${m.added.length > 1 ? "s" : ""}` : "Already in chat");
+        } else {
+          mErr = m.error || "Could not add members";
+        }
+        paintMembers();
+        return;
+      }
+      if ("chat_remove_member" in m) {
+        if (m.chat_remove_member !== thread) return;
+        mBusy = false;
+        if (m.ok) {
+          mConfirmMri = ""; mErr = ""; mpopPinned = mAddOpen;
+          if (m.label && !m.self) applyLabel(m.label);
+          toast(m.self ? "Left group chat" : "Member removed");
+          if (m.self) showMembers(false);
+        } else {
+          mErr = m.error || "Could not remove member";
+        }
+        paintMembers();
+        return;
+      }
       // Relayed frames name their chat: those of a chat left since (split) are dropped.
       if ("thread" in m && m.thread !== thread) return;
       if ("receipts" in m) {
@@ -2147,7 +2362,10 @@
       else if ("sent" in m) onSent(m);
     };
     ws.onclose = () => {
-      banner.closed(); own.closed();
+      banner.closed(); own.closed(); newChat.lost(); mAddPicker.lost();
+      if (mpopRosterReq) { mpopRosterReq = ""; roster = null; if (!$mpop.hidden) paintMembers(); }
+      if (renameBusy) { closeRename(false); toast("Connection lost"); }
+      if (mBusy) { mBusy = false; mErr = "Connection lost"; if (!$mpop.hidden) paintMembers(); }
       typing.clear(); renderTyping();
       for (const b of asks.splice(0)) b.lost();
       sends.lost();

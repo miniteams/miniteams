@@ -86,6 +86,12 @@ uv run miniteams watch --thread 19:xxx@thread.v2 --once   # one JSON line per ma
 uv run miniteams dump             # dump your Notes' full history (oldest → newest)
 uv run miniteams dump --thread 19:xxx@thread.v2        # dump a conversation
 uv run miniteams dump --jsonl > notes.jsonl            # full-detail JSON per line
+uv run miniteams people "Alice"                        # search people (native directory + names.db; --limit, --json)
+uv run miniteams chat create "Alice" "Bob" --topic "Launch" --message "hello"   # create a named private group chat
+uv run miniteams chat create --from-chat 19:xxx@thread.v2 --exclude "Bob" --topic "Subgroup" --dry-run
+uv run miniteams chat add 19:xxx@thread.v2 "Clara" --history 7d   # add members (--from-chat, --history all|none|<N>d; default: all)
+uv run miniteams chat remove 19:xxx@thread.v2 "Clara"             # remove a member (or `me` to leave)
+uv run miniteams chat rename 19:xxx@thread.v2 "Launch v2"         # rename a private group chat
 ```
 
 `mcp` serves your Teams to an MCP client over stdin/stdout (spec 008). Reads come from the
@@ -116,7 +122,7 @@ name reads as far; case and accents ignored, longest first) mentions that member
 name settles a shared one) shown as `label`, the whole `@{Who|label}` read raw, markup and all, up to its
 `}` (the last `|` splits; an empty label shows the full name; the label: one line, up to 200 characters, no `|` or `}`, no tab or other blank but the space, no control, format, private-use or unassigned character) (spec 033); `@everyone` mentions a group chat; `\@` is a literal `@`, and an email or code is never a mention. A name matching nobody or several members (`ambiguous
 mention @Lee: Ann Lee, Bob Lee (\@ for a literal @)`), a malformed label, a roster that cannot be fetched, `@everyone` on a 1:1,
-more than 50 mentions or 28 KB of HTML refuse the send (an MCP error, exit 2 for the CLI), nothing written. `--read-only` keeps every writing tool
+more than 50 mentions or 28 KB of HTML refuse the send (an MCP error, exit 2 for the CLI), nothing written. `search_people` looks up people via Teams' native Substrate suggestions merged with local `names.db` (read-only); `create_chat`, `add_chat_members` (sharing all history by default, or `none`/`days` + `history_days`), `remove_chat_member` and `rename_chat` create and manage named private group chats (including importing human members from another chat via `from_chat` + `exclude`; spec 048). `--read-only` keeps every writing tool
 out of the list. Nothing needs a token until the
 API is called or `read_messages` meets an app card due a refresh (with no token: the stored card, no sign-in started); a dead credential makes an API call return a device-login URL and code, and `login` reports the
 same flow. The server needs the project's `.env` and `data/`, so register it as
@@ -368,6 +374,7 @@ A chat's own view, `/chat/<thread>`: history, live updates, composer. Settings a
   - ☰ folds the list, or opens it over the chat below 700px.
   - Ctrl+K jumps to the list's filter: ↑/↓ pick a row, Enter opens it as a click does. Seen and Muted sit behind ⋯ in a narrow list.
   - **Sections** (see above) work the same here, with their own Recent / Sections choice and folds.
+- **Group chats** (spec 048): `+` in the widget header and the split chat list opens the **New group chat** dialog (optional title, live people search, **Import from chat** to pull human members from an existing conversation as removable chips, and an optional first message). On private group chats (`@thread.v2`, not 1:1, meetings, channels, or system threads), `✎` renames the chat inline and the members popover adds **+ Add people** (search or import from chat, history sharing defaulting to **All history** with **Last N days** and **No history**) and per-member `×` removal with confirmation.
 - **Images**: served from the archive's `media/` folder, else fetched from Teams by `web` (memory only, never written
   to the archive; archives run with `--no-media` or without `images` in `--media` show theirs this way). One the page cannot load yet is retried
   for about 30 s, then reads `[image not archived]`. A Giphy GIF (spec 031) shows inline too: the archived copy

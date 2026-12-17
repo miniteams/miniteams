@@ -536,7 +536,7 @@ def clean_topic(topic: str | None, *, required: bool) -> str | None:
     return cleaned
 
 
-def _validate_person_mris(mris: list[str]) -> list[str]:
+def validate_person_mris(mris: list[str]) -> list[str]:
     clean: list[str] = []
     seen: set[str] = set()
     for raw in mris:
@@ -564,7 +564,7 @@ def create_group_chat(
     me = _bare_mri(creator_mri)
     if not _MRI_RE.fullmatch(me):
         raise ValueError(f"invalid creator MRI: {creator_mri!r}")
-    others = [m for m in _validate_person_mris(member_mris) if m != me]
+    others = [m for m in validate_person_mris(member_mris) if m != me]
     if not others:
         raise ValueError("at least one other member is required to create a group chat")
     cleaned_topic = clean_topic(topic, required=False)
@@ -616,7 +616,7 @@ def add_members(
 ) -> dict[str, Any]:
     """Add members to an existing private group chat with the chosen `shareHistoryTime`."""
     tid = require_group_chat(thread_id)
-    mris = _validate_person_mris(member_mris)
+    mris = validate_person_mris(member_mris)
     if not mris:
         raise ValueError("at least one member is required")
     body = {"members": [{"id": m, "role": "User", "shareHistoryTime": share_history_time} for m in mris]}
@@ -644,7 +644,7 @@ def remove_member(
 ) -> dict[str, Any]:
     """Remove a member (or self, to leave) from an existing private group chat."""
     tid = require_group_chat(thread_id)
-    mris = _validate_person_mris([member_mri])
+    mris = validate_person_mris([member_mri])
     mri = mris[0]
     resp = _CLIENT.delete(
         f"{_thread_url(settings, tid)}/members/{quote(mri, safe='')}",
