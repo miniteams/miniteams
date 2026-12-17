@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote, unquote, urlparse
 
@@ -73,7 +74,7 @@ def parse_history(
 
     Accepts `"all"`, `"none"`, `"<N>d"`, or `spec="days"` with positive integer `days`.
     """
-    raw = (spec or "all").strip().lower()
+    raw = spec.strip().lower()
     if days is not None:
         if isinstance(days, bool) or not isinstance(days, int) or days < 1:
             raise ValueError("history_days must be a positive integer")
@@ -442,16 +443,85 @@ def filter_roster(
             continue
         seen.add(mri)
         entry = {"mri": mri, "name": str(member.get("name") or "")}
-        if needles and _matches_exclude(entry, needles):
-            excluded.append(entry)
-        elif mri in skip:
+        # Skip immutable/existing MRIs before applying exclude so creator or already-present members
+        # are never reported as excluded.
+        if mri in skip:
             skipped.append(entry)
+        elif needles and _matches_exclude(entry, needles):
+            excluded.append(entry)
         else:
             kept.append(entry)
     return kept, skipped, excluded
 
 
-def _clean_topic(topic: str | None, *, required: bool) -> str | None:
+def collect_members(
+    settings: Settings,
+    skype_token: str,
+    *,
+    people: list[str] | tuple[str, ...] = (),
+    from_chats: list[str] | tuple[str, ...] = (),
+    exclude: list[str] | tuple[str, ...] = (),
+    skip_mris: set[str] | frozenset[str] = frozenset(),
+    substrate_token: str | None = None,
+    directory: Directory | None = None,
+) -> tuple[list[dict[str, str]], list[dict[str, str]], list[dict[str, str]]]:
+    """Resolve explicit `people` and import human rosters from `from_chats`, then filter."""
+    combined: list[dict[str, str]] = []
+    for query in people:
+        person = resolve_person(settings, query, substrate_token=substrate_token, directory=directory)
+        combined.append({"mri": person["mri"], "name": person["name"]})
+    for source in from_chats:
+        combined.extend(fetch_thread_roster(settings, skype_token, source, directory=directory))
+    return filter_roster(combined, exclude=exclude, skip_mris=skip_mris)
+
+
+def resolve_member_target(
+    settings: Settings,
+    skype_token: str,
+    thread_id: str,
+    query: str,
+    *,
+    creator_mri: str = "",
+    substrate_token: str | None = None,
+    directory: Directory | None = None,
+) -> dict[str, str]:
+    """Resolve a member to remove from `thread_id`: `me`, raw MRI, target roster match, else directory."""
+    raw = query.strip()
+    if not raw:
+        raise ValueError("member query is required")
+    if raw.casefold() == "me":
+        me = _bare_mri(creator_mri)
+        if not _MRI_RE.fullmatch(me):
+            raise ValueError("cannot resolve 'me': own MRI unavailable")
+        known = _known_local_names(settings, directory, [me]).get(me, "")
+        return {"mri": me, "name": known}
+    if _MRI_RE.fullmatch(raw):
+        person = resolve_person(settings, raw, substrate_token=None, directory=directory)
+        return {"mri": person["mri"], "name": person["name"]}
+
+    roster = fetch_thread_roster(settings, skype_token, thread_id, directory=directory)
+    roster_by_mri = {m["mri"]: m for m in roster}
+    folded = fold(raw)
+    if folded:
+        exact = [m for m in roster if m["name"] and fold(m["name"]) == folded]
+        if len(exact) == 1:
+            return exact[0]
+        partial = [m for m in roster if m["name"] and folded in fold(m["name"])]
+        if len(partial) == 1:
+            return partial[0]
+        if len(partial) > 1:
+            shown = ", ".join(_format_candidate(p) for p in partial[:8])
+            extra = f" (+{len(partial) - 8} more)" if len(partial) > 8 else ""
+            raise ValueError(f"ambiguous member {raw!r} in chat: matched {len(partial)} ({shown}{extra})")
+
+    person = resolve_person(settings, raw, substrate_token=substrate_token, directory=directory)
+    if person["mri"] not in roster_by_mri:
+        label = person["name"] or person["mri"]
+        raise ValueError(f"{label} is not a member of {thread_id}")
+    return {"mri": person["mri"], "name": person["name"] or roster_by_mri[person["mri"]]["name"]}
+
+
+def clean_topic(topic: str | None, *, required: bool) -> str | None:
     if topic is None:
         if required:
             raise ValueError("topic is required")
@@ -488,6 +558,7 @@ def create_group_chat(
     topic: str | None = None,
     message: str | None = None,
     display_name: str = "",
+    on_message_sent: Callable[[str], None] | None = None,
 ) -> str:
     """Create a private group chat (`@thread.v2`), optionally sending its first message; returns thread id."""
     me = _bare_mri(creator_mri)
@@ -496,7 +567,7 @@ def create_group_chat(
     others = [m for m in _validate_person_mris(member_mris) if m != me]
     if not others:
         raise ValueError("at least one other member is required to create a group chat")
-    cleaned_topic = _clean_topic(topic, required=False)
+    cleaned_topic = clean_topic(topic, required=False)
     first_message = message if message and message.strip() else None
     if first_message is not None and too_long(first_message):
         raise ValueError("message too long for Teams")
@@ -526,7 +597,12 @@ def create_group_chat(
         status=resp.status_code,
     )
     if first_message is not None:
-        send_message(settings, skype_token, thread_id, first_message, display_name)
+        try:
+            sent = send_message(settings, skype_token, thread_id, first_message, display_name)
+        except Exception as exc:  # noqa: BLE001 — preserve the newly created thread_id on partial failure
+            raise RuntimeError(f"chat {thread_id} created, but first message failed: {failure(exc)}") from exc
+        if on_message_sent is not None and (cid := str(sent.get("clientmessageid") or "")):
+            on_message_sent(cid)
     return thread_id
 
 
@@ -587,7 +663,7 @@ def rename_chat(
 ) -> dict[str, Any]:
     """Set or change the topic (display name) of an existing private group chat."""
     tid = require_group_chat(thread_id)
-    cleaned = _clean_topic(topic, required=True)
+    cleaned = clean_topic(topic, required=True)
     resp = _CLIENT.put(
         f"{_thread_url(settings, tid)}/properties?name=topic",
         headers=_headers(skype_token, settings),

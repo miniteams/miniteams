@@ -396,7 +396,7 @@ def test_parse_history_and_add_members_payloads_and_guards(tmp_path: Path) -> No
     # Huge N clamps cleanly to 1 without OverflowError.
     assert parse_history("9" * 400 + "d", now_s=now_s)[0] == 1
 
-    for bad in ("0d", "forever", "days"):
+    for bad in ("", " ", "0d", "forever", "days"):
         with pytest.raises(ValueError):
             parse_history(bad)
     with pytest.raises(ValueError):
@@ -494,3 +494,36 @@ def test_http_errors_surface_reason(tmp_path: Path) -> None:
         pytest.raises(RuntimeError, match="Location"),
     ):
         create_group_chat(settings, "sk-tok", ME_MRI, [ALICE_MRI])
+
+
+def test_create_first_message_partial_failure_preserves_thread_id(tmp_path: Path) -> None:
+    """048-AC3: if sending the optional first message fails, error reports the created thread_id."""
+    settings = _settings(tmp_path)
+    responses = [
+        _response(
+            "POST",
+            "https://emea.ng.msg.teams.microsoft.com/v1/threads",
+            201,
+            headers={"Location": f"https://emea.ng.msg.teams.microsoft.com/v1/threads/{GROUP_ID}"},
+        ),
+        _response("POST", "https://emea.ng.msg.teams.microsoft.com/v1/messages", 503),
+    ]
+    with (
+        patch("miniteams.group_chat._CLIENT.post", side_effect=responses),
+        pytest.raises(RuntimeError, match=GROUP_ID) as exc_info,
+    ):
+        create_group_chat(settings, "sk-tok", ME_MRI, [ALICE_MRI], message="Hello")
+    assert "503" in str(exc_info.value)
+
+
+def test_filter_roster_skips_before_exclude() -> None:
+    """048-AC4: skip_mris (creator or existing) is skipped, never reported as excluded."""
+    members = [
+        {"mri": ME_MRI, "name": "Alice Creator"},
+        {"mri": ALICE_MRI, "name": "Alice Other"},
+        {"mri": BOB_MRI, "name": "Bob Chen"},
+    ]
+    kept, skipped, excluded = filter_roster(members, exclude=["Alice"], skip_mris={ME_MRI})
+    assert [m["mri"] for m in kept] == [BOB_MRI]
+    assert [m["mri"] for m in skipped] == [ME_MRI]
+    assert [m["mri"] for m in excluded] == [ALICE_MRI]

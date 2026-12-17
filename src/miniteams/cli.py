@@ -743,6 +743,289 @@ def _non_negative_int(value: str) -> int:
     return n
 
 
+def _cli_substrate_token(settings: Settings) -> str | None:
+    from .auth import token_source
+
+    try:
+        return token_source(settings).substrate_token()
+    except Exception:  # noqa: BLE001 — degrade gracefully to local names.db
+        return None
+
+
+def _print_json(payload: Any) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def cmd_people(settings: Settings, args: argparse.Namespace) -> int:
+    """Search people via native Substrate suggestions merged with local names.db."""
+    from .group_chat import search_people
+
+    query = (args.query or "").strip()
+    if not query:
+        print("people: query must not be empty", file=sys.stderr)
+        return 2
+    hits = search_people(
+        settings,
+        query,
+        substrate_token=_cli_substrate_token(settings),
+        limit=args.limit,
+    )
+    if args.as_json:
+        _print_json(hits)
+        return 0
+    if not hits:
+        print("no matching people", file=sys.stderr)
+        return 0
+    for p in hits:
+        parts = [p["name"] or "?"]
+        if p["email"]:
+            parts.append(f"<{p['email']}>")
+        if p["job_title"]:
+            parts.append(f"[{p['job_title']}]")
+        parts.append(p["mri"])
+        parts.append(f"({p['source']})")
+        print("  ".join(parts))
+    return 0
+
+
+def cmd_chat_create(settings: Settings, args: argparse.Namespace) -> int:
+    """Create a named private group chat, optionally importing members from other chats."""
+    from .auth import self_mri, token_source
+    from .group_chat import clean_topic, collect_members, create_group_chat, parse_thread_ref
+    from .send import too_long
+
+    people = list(args.people or [])
+    from_chats = list(args.from_chat or [])
+    exclude = list(args.exclude or [])
+    if not people and not from_chats:
+        print("chat create: specify at least one person or --from-chat", file=sys.stderr)
+        return 2
+    try:
+        topic = clean_topic(args.topic, required=False)
+        from_chats = [parse_thread_ref(src) for src in from_chats]
+    except ValueError as exc:
+        print(f"chat create: {exc}", file=sys.stderr)
+        return 2
+    if args.message and args.message.strip() and too_long(args.message):
+        print("chat create: message too long for Teams", file=sys.stderr)
+        return 2
+
+    aad, skype_token = _ensure_skype_token(settings)
+    me = self_mri(str(aad.get("access_token") or ""))
+    if not me:
+        print("chat create: token has no oid claim", file=sys.stderr)
+        return 1
+    sub_tok = _cli_substrate_token(settings)
+    try:
+        kept, _skipped, excluded = collect_members(
+            settings,
+            skype_token,
+            people=people,
+            from_chats=from_chats,
+            exclude=exclude,
+            skip_mris={me},
+            substrate_token=sub_tok,
+        )
+    except ValueError as exc:
+        print(f"chat create: {exc}", file=sys.stderr)
+        return 2
+    if not kept:
+        print("chat create: no other members left after exclusions", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        plan = {
+            "dry_run": True,
+            "topic": topic,
+            "members": kept,
+            "excluded": excluded,
+            "message": args.message,
+        }
+        if args.as_json:
+            _print_json(plan)
+        else:
+            if topic:
+                print(f"topic: {topic}", file=sys.stderr)
+            for m in kept:
+                print(f"  + {m['name'] or '?'}  {m['mri']}", file=sys.stderr)
+            for m in excluded:
+                print(f"  - excluded: {m['name'] or '?'}  {m['mri']}", file=sys.stderr)
+            print(f"dry-run: would create group chat with {len(kept) + 1} members", file=sys.stderr)
+        return 0
+
+    display_name = token_source(settings).display_name()
+    thread_id = create_group_chat(
+        settings,
+        skype_token,
+        me,
+        [m["mri"] for m in kept],
+        topic=topic,
+        message=args.message,
+        display_name=display_name,
+    )
+    if args.as_json:
+        _print_json(
+            {
+                "thread_id": thread_id,
+                "topic": topic,
+                "members": kept,
+                "excluded": excluded,
+            }
+        )
+    else:
+        print(thread_id)
+    return 0
+
+
+def cmd_chat_add(settings: Settings, args: argparse.Namespace) -> int:
+    """Add people (and/or another chat's human members) to an existing private group chat."""
+    from .group_chat import (
+        add_members,
+        collect_members,
+        fetch_thread_roster,
+        parse_history,
+        parse_thread_ref,
+        require_group_chat,
+    )
+
+    people = list(args.people or [])
+    from_chats = list(args.from_chat or [])
+    exclude = list(args.exclude or [])
+    if not people and not from_chats:
+        print("chat add: specify at least one person or --from-chat", file=sys.stderr)
+        return 2
+    try:
+        tid = require_group_chat(args.thread)
+        from_chats = [parse_thread_ref(src) for src in from_chats]
+        share_ms, history_label = parse_history(args.history)
+    except ValueError as exc:
+        print(f"chat add: {exc}", file=sys.stderr)
+        return 2
+
+    _, skype_token = _ensure_skype_token(settings)
+    sub_tok = _cli_substrate_token(settings)
+    existing = fetch_thread_roster(settings, skype_token, tid)
+    existing_mris = {m["mri"] for m in existing}
+    try:
+        kept, skipped, excluded = collect_members(
+            settings,
+            skype_token,
+            people=people,
+            from_chats=from_chats,
+            exclude=exclude,
+            skip_mris=existing_mris,
+            substrate_token=sub_tok,
+        )
+    except ValueError as exc:
+        print(f"chat add: {exc}", file=sys.stderr)
+        return 2
+
+    if args.dry_run:
+        plan = {
+            "dry_run": True,
+            "thread_id": tid,
+            "history": history_label,
+            "to_add": kept,
+            "skipped_existing": skipped,
+            "excluded": excluded,
+        }
+        if args.as_json:
+            _print_json(plan)
+        else:
+            for m in kept:
+                print(f"  + {m['name'] or '?'}  {m['mri']}", file=sys.stderr)
+            print(
+                f"dry-run: would add {len(kept)} ({len(skipped)} already present, "
+                f"{len(excluded)} excluded, history={history_label})",
+                file=sys.stderr,
+            )
+        return 0
+
+    if kept:
+        add_members(settings, skype_token, tid, [m["mri"] for m in kept], share_history_time=share_ms)
+    if args.as_json:
+        _print_json(
+            {
+                "thread_id": tid,
+                "added": kept,
+                "skipped_existing": skipped,
+                "excluded": excluded,
+                "history": history_label,
+            }
+        )
+    elif kept:
+        print(
+            f"added {len(kept)} → {tid} ({len(skipped)} already present, history={history_label})",
+            file=sys.stderr,
+        )
+    else:
+        print(f"nothing to add ({len(skipped)} already in {tid})", file=sys.stderr)
+    return 0
+
+
+def cmd_chat_remove(settings: Settings, args: argparse.Namespace) -> int:
+    """Remove a member (or 'me' to leave) from a private group chat."""
+    from .auth import self_mri
+    from .group_chat import remove_member, require_group_chat, resolve_member_target
+
+    if not (args.person or "").strip():
+        print("chat remove: person must not be empty", file=sys.stderr)
+        return 2
+    try:
+        tid = require_group_chat(args.thread)
+    except ValueError as exc:
+        print(f"chat remove: {exc}", file=sys.stderr)
+        return 2
+
+    aad, skype_token = _ensure_skype_token(settings)
+    me = self_mri(str(aad.get("access_token") or ""))
+    sub_tok = _cli_substrate_token(settings)
+    try:
+        target = resolve_member_target(
+            settings,
+            skype_token,
+            tid,
+            args.person,
+            creator_mri=me,
+            substrate_token=sub_tok,
+        )
+    except ValueError as exc:
+        print(f"chat remove: {exc}", file=sys.stderr)
+        return 2
+
+    remove_member(settings, skype_token, tid, target["mri"])
+    if args.as_json:
+        _print_json({"thread_id": tid, "removed": target})
+    else:
+        label = target["name"] or target["mri"]
+        print(
+            f"removed {label} from {tid} (note: previously shared history remains readable)",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def cmd_chat_rename(settings: Settings, args: argparse.Namespace) -> int:
+    """Set or change the topic of an existing private group chat."""
+    from .group_chat import clean_topic, rename_chat, require_group_chat
+
+    try:
+        tid = require_group_chat(args.thread)
+        cleaned = clean_topic(args.topic, required=True)
+        assert cleaned is not None
+    except ValueError as exc:
+        print(f"chat rename: {exc}", file=sys.stderr)
+        return 2
+
+    _, skype_token = _ensure_skype_token(settings)
+    rename_chat(settings, skype_token, tid, cleaned)
+    if args.as_json:
+        _print_json({"thread_id": tid, "topic": cleaned})
+    else:
+        print(f"renamed {tid} → {cleaned}", file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="miniteams",
@@ -874,6 +1157,73 @@ def main(argv: list[str] | None = None) -> int:
     p_chats.add_argument("--all", action="store_true", help="include channels and meeting chats too")
     p_chats.add_argument("--jsonl", action="store_true", help="emit one JSON object per chat")
     p_chats.set_defaults(func=cmd_chats)
+
+    p_people = sub.add_parser("people", help="search people in Teams directory and local names.db")
+    p_people.add_argument("query", help="name or email fragment")
+    p_people.add_argument("--limit", type=_positive_int, default=10, help="max results (default: 10)")
+    p_people.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    p_people.set_defaults(func=cmd_people)
+
+    p_chat = sub.add_parser("chat", help="create and manage named private group chats")
+    chat_sub = p_chat.add_subparsers(dest="chat_command", required=True)
+
+    p_chat_create = chat_sub.add_parser("create", help="create a named private group chat")
+    p_chat_create.add_argument("people", nargs="*", help="person name, email, or raw 8: MRI")
+    p_chat_create.add_argument("--topic", help="group chat title")
+    p_chat_create.add_argument(
+        "--from-chat",
+        action="append",
+        metavar="THREAD",
+        help="import all human members from this chat id or /l/chat/... link (repeatable)",
+    )
+    p_chat_create.add_argument(
+        "--exclude",
+        action="append",
+        metavar="QUERY",
+        help="drop matching members by name fragment or MRI (repeatable)",
+    )
+    p_chat_create.add_argument("--message", help="optional first message to send into the new chat")
+    p_chat_create.add_argument(
+        "--dry-run", action="store_true", help="resolve the roster without creating the chat"
+    )
+    p_chat_create.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    p_chat_create.set_defaults(func=cmd_chat_create)
+
+    p_chat_add = chat_sub.add_parser("add", help="add members to a private group chat")
+    p_chat_add.add_argument("thread", help="target group chat id or /l/chat/... link")
+    p_chat_add.add_argument("people", nargs="*", help="person name, email, or raw 8: MRI")
+    p_chat_add.add_argument(
+        "--from-chat",
+        action="append",
+        metavar="THREAD",
+        help="import all human members from this chat id or /l/chat/... link (repeatable)",
+    )
+    p_chat_add.add_argument(
+        "--exclude",
+        action="append",
+        metavar="QUERY",
+        help="drop matching members by name fragment or MRI (repeatable)",
+    )
+    p_chat_add.add_argument(
+        "--history",
+        default="all",
+        help="shared chat history: all (default), none, or <N>d (e.g. 7d)",
+    )
+    p_chat_add.add_argument("--dry-run", action="store_true", help="show who would be added without writing")
+    p_chat_add.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    p_chat_add.set_defaults(func=cmd_chat_add)
+
+    p_chat_remove = chat_sub.add_parser("remove", help="remove a member (or 'me') from a private group chat")
+    p_chat_remove.add_argument("thread", help="target group chat id or /l/chat/... link")
+    p_chat_remove.add_argument("person", help="member name, email, raw 8: MRI, or 'me' to leave")
+    p_chat_remove.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    p_chat_remove.set_defaults(func=cmd_chat_remove)
+
+    p_chat_rename = chat_sub.add_parser("rename", help="rename a private group chat")
+    p_chat_rename.add_argument("thread", help="target group chat id or /l/chat/... link")
+    p_chat_rename.add_argument("topic", help="new chat title")
+    p_chat_rename.add_argument("--json", dest="as_json", action="store_true", help="emit JSON output")
+    p_chat_rename.set_defaults(func=cmd_chat_rename)
 
     p_archive = sub.add_parser("archive", help="build/refresh a resumable local chat archive")
     p_archive.add_argument("--data-dir", default="data", help="archive root (default: ./data)")
@@ -1061,7 +1411,7 @@ def main(argv: list[str] | None = None) -> int:
     p_stream.set_defaults(func=cmd_stream)
 
     # A prefix match would silently pick an option the user never typed (`--browser` → `--browser-login`).
-    for subparser in sub.choices.values():
+    for subparser in (*sub.choices.values(), *chat_sub.choices.values()):
         subparser.allow_abbrev = False
     args = parser.parse_args(argv)
     # A one-shot override on a timer stops being an override: it would re-request every dead asset
