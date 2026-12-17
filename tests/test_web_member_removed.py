@@ -819,3 +819,171 @@ async def test_apply_ignore_keeps_fallback_after_consecutive_live_delete_member(
     assert board.rows[CHAT]["last_id"] == "1000"
     assert board.rows[CHAT]["text"] == "real last"
     assert board.rows[CHAT]["unread"] is False
+
+
+# --- Empty lastMessage (meeting chats whose version bumped on DeleteMember) ---
+
+
+async def test_bootstrap_resolves_empty_last_message_meeting_bumped_by_delete_member(
+    quiet_directory: Directory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """047-AC6/AC8: empty lastMessage meeting bumped by DeleteMember resolves and toggles."""
+    meeting = "19:meeting_empty@thread.v2"
+    data_dir = tmp_path / "data"
+    conv = {
+        "id": meeting,
+        "version": 1797436594292,  # 2026-12-16T15:56:34Z
+        "properties": {"consumptionhorizon": "1000;1000;0"},
+        "lastMessage": {},
+    }
+    _make_archive(
+        data_dir,
+        meeting,
+        [
+            {
+                "id": "1000",
+                "composetime": "2024-03-04T14:32:30Z",
+                "messagetype": "Event/Call",
+                "content": "",
+            },
+            {
+                "id": "1797436593862",
+                "composetime": "2026-12-16T15:56:33Z",
+                "messagetype": DEL,
+                "content": "",
+            },
+        ],
+        raw=conv,
+    )
+    history = [
+        {
+            "id": "1000",
+            "composetime": "2024-03-04T14:32:30Z",
+            "messagetype": "Event/Call",
+            "content": "",
+        },
+        {
+            "id": "1797436593862",
+            "composetime": "2026-12-16T15:56:33Z",
+            "messagetype": DEL,
+            "content": "",
+        },
+    ]
+    monkeypatch.setattr(W, "fetch_history", lambda *a, **kw: history)
+    seed = W.seed_from_archive(data_dir, ME)
+
+    # Shape 1: bootstrap with ignore_member_removed=True resolves empty lastMessage back to 2024.
+    dm_raw: dict[str, dict[str, str]] = {}
+    dm_fb: dict[str, dict[str, str]] = {}
+    rows_on = await W.bootstrap(
+        [[conv]],
+        quiet_directory,
+        limit=0,
+        me=ME,
+        seed=seed,
+        ignore_member_removed=True,
+        data_dir=data_dir,
+        delete_member_raw=dm_raw,
+        delete_member_fallback=dm_fb,
+    )
+    assert rows_on[meeting]["last_activity"] == "2024-03-04T14:32:30Z"
+    assert rows_on[meeting]["last_id"] == "1000"
+    assert rows_on[meeting]["text"] == "📞 call started"
+    assert rows_on[meeting]["unread"] is False
+    assert dm_raw[meeting]["last_activity"] == "2026-12-16T15:56:34Z"
+    assert dm_fb[meeting]["last_activity"] == "2024-03-04T14:32:30Z"
+
+    # Shape 2: seeded empty-lastMessage row (2026-12-16 version) is replaced by older resolved row.
+    prefs_path = tmp_path / "prefs.json"
+    prefs_path.write_text(json.dumps({"ignore_member_removed": True}))
+    board_on = W.Board(
+        W.seeded_rows(seed, 0), quiet_directory, me=ME, seed=seed, data_dir=data_dir, prefs_path=prefs_path
+    )
+    assert board_on.rows[meeting]["last_activity"] == "2026-12-16T15:56:34Z"
+    board_on.replace(rows_on, busy=False, delete_member_raw=dm_raw, delete_member_fallback=dm_fb)
+    assert board_on.rows[meeting]["last_activity"] == "2024-03-04T14:32:30Z"
+
+    # Shape 3: bootstrap with ignore_member_removed=False still captures raw so runtime toggle ON sinks it.
+    dm_raw_off: dict[str, dict[str, str]] = {}
+    dm_fb_off: dict[str, dict[str, str]] = {}
+    rows_off = await W.bootstrap(
+        [[conv]],
+        quiet_directory,
+        limit=0,
+        me=ME,
+        seed=seed,
+        ignore_member_removed=False,
+        data_dir=data_dir,
+        delete_member_raw=dm_raw_off,
+        delete_member_fallback=dm_fb_off,
+    )
+    board_off = W.Board(
+        {}, quiet_directory, me=ME, seed=seed, data_dir=data_dir, prefs_path=tmp_path / "prefs-off.json"
+    )
+    board_off.replace(rows_off, busy=False, delete_member_raw=dm_raw_off, delete_member_fallback=dm_fb_off)
+    assert board_off.rows[meeting]["last_activity"] == "2026-12-16T15:56:34Z"
+    assert board_off.rows[meeting]["unread"] is False
+
+    await board_off.set_pref("ignore_member_removed", True)
+    assert board_off.rows[meeting]["last_activity"] == "2024-03-04T14:32:30Z"
+    assert board_off.rows[meeting]["text"] == "📞 call started"
+    assert board_off.rows[meeting]["unread"] is False
+
+    await board_off.set_pref("ignore_member_removed", False)
+    assert board_off.rows[meeting]["last_activity"] == "2026-12-16T15:56:34Z"
+    assert board_off.rows[meeting]["text"] == ""
+    assert board_off.rows[meeting]["unread"] is False
+
+
+async def test_bootstrap_resolves_empty_last_message_from_archive_when_history_empty(
+    quiet_directory: Directory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """047-AC6: empty lastMessage falls back to archive top when Teams history returns empty."""
+    meeting = "19:meeting_nohist@thread.v2"
+    data_dir = tmp_path / "data"
+    conv = {"id": meeting, "version": 1797436594292, "properties": {}, "lastMessage": {}}
+    _make_archive(
+        data_dir,
+        meeting,
+        [
+            {"id": "1000", "composetime": "2024-03-04T14:32:30Z", "messagetype": "Event/Call", "content": ""},
+            {"id": "2000", "composetime": "2026-12-16T15:56:33Z", "messagetype": DEL, "content": ""},
+        ],
+        raw=conv,
+    )
+    monkeypatch.setattr(W, "fetch_history", lambda *a, **kw: [])
+    seed = W.seed_from_archive(data_dir, ME)
+    rows = await W.bootstrap(
+        [[conv]],
+        quiet_directory,
+        limit=0,
+        me=ME,
+        seed=seed,
+        ignore_member_removed=True,
+        data_dir=data_dir,
+    )
+    assert rows[meeting]["last_activity"] == "2024-03-04T14:32:30Z"
+    assert rows[meeting]["last_id"] == "1000"
+
+
+async def test_bootstrap_empty_last_message_skips_trailing_receipt_and_control(
+    quiet_directory: Directory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """047-AC6/L1: empty lastMessage ignores trailing read receipts / Control/* when checking head type."""
+    meeting = "19:meeting_receipt@thread.v2"
+    conv = {"id": meeting, "version": 1797436594292, "properties": {}, "lastMessage": {}}
+    history = [
+        {"id": "1000", "composetime": "2024-03-04T14:32:30Z", "messagetype": "Event/Call", "content": ""},
+        {"id": "2000", "composetime": "2026-12-16T15:56:33Z", "messagetype": DEL, "content": ""},
+        {
+            "id": "2001",
+            "composetime": "2026-12-16T15:56:34Z",
+            "messagetype": "ThreadActivity/MemberConsumptionHorizonUpdate",
+            "content": "",
+        },
+        {"id": "2002", "composetime": "2026-12-16T15:56:35Z", "messagetype": "Control/Typing", "content": ""},
+    ]
+    monkeypatch.setattr(W, "fetch_history", lambda *a, **kw: history)
+    rows = await W.bootstrap([[conv]], quiet_directory, limit=0, me=ME, ignore_member_removed=True)
+    assert rows[meeting]["last_activity"] == "2024-03-04T14:32:30Z"
+    assert rows[meeting]["last_id"] == "1000"

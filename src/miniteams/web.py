@@ -384,15 +384,18 @@ def _activity_snap(row: dict[str, Any]) -> dict[str, str]:
 
 
 def _apply_activity(row: dict[str, Any], snap: dict[str, str]) -> None:
-    row.update(snap)
-    row["unread"] = is_unread(row["last_id"], str(row.get("read_id") or ""))
+    row.update({key: snap[key] for key in _ACTIVITY_KEYS})
+    unread_id = "" if snap.get("synthetic_last_id") else row["last_id"]
+    row["unread"] = is_unread(unread_id, str(row.get("read_id") or ""))
 
 
-def _latest_eligible(messages: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Newest board-eligible message in chronological `messages`, skipping removals, receipts and Control."""
+def _latest_eligible(
+    messages: list[dict[str, Any]], *, exclude: frozenset[str] = _FALLBACK_EXCLUDE
+) -> dict[str, Any] | None:
+    """Newest board-eligible message in chronological `messages`, skipping `exclude` and Control."""
     for message in reversed(messages):
         msgtype = str(message.get("messagetype") or "")
-        if not msgtype.startswith("Control/") and msgtype not in _FALLBACK_EXCLUDE:
+        if not msgtype.startswith("Control/") and msgtype not in exclude:
             return message
     return None
 
@@ -425,6 +428,15 @@ def _safe_seeded_dir(data_dir: Path, seeded_dir: str) -> Path | None:
     return data_dir / seeded_dir
 
 
+async def _archived_chat_dir(data_dir: Path, thread_id: str, seeded_dir: str) -> Path | None:
+    chat_dir = _safe_seeded_dir(data_dir, seeded_dir)
+    if chat_dir is not None:
+        return chat_dir
+    with contextlib.suppress(ArchiveUnavailable):
+        return await io("dir", archive_dir, data_dir, thread_id)
+    return None
+
+
 async def _resolve_delete_member(
     thread_id: str,
     directory: Directory | None,
@@ -438,10 +450,7 @@ async def _resolve_delete_member(
     """Fallback activity snapshot for a chat headed by `ThreadActivity/DeleteMember`, else None."""
     msg = _latest_eligible(recent) if recent else None
     if msg is None and data_dir is not None:
-        chat_dir = _safe_seeded_dir(data_dir, seeded_dir)
-        if chat_dir is None:
-            with contextlib.suppress(ArchiveUnavailable):
-                chat_dir = await io("dir", archive_dir, data_dir, thread_id)
+        chat_dir = await _archived_chat_dir(data_dir, thread_id, seeded_dir)
         if chat_dir is not None:
             with contextlib.suppress(ArchiveUnavailable):
                 msg = await io("history", latest_message, chat_dir, exclude_types=_FALLBACK_EXCLUDE)
@@ -520,10 +529,30 @@ async def bootstrap(
                 row["last_id"] = str(recent[-1].get("id") or "")
             if scan:
                 await _scan_mentions(row, recent, directory, me)
-            last_type = str((conv.get("lastMessage") or {}).get("messagetype") or "")
+            raw_last = conv.get("lastMessage") or {}
+            last_type = str(raw_last.get("messagetype") or "")
+            synthetic_last_id = not str(raw_last.get("id") or "")
+            if not last_type:
+                # Meeting chats often omit `lastMessage` and bump `version` on member removals.
+                silent = frozenset(_SILENT_TYPES)
+                if recent:
+                    top_msg = _latest_eligible(recent, exclude=silent)
+                    if top_msg is not None:
+                        last_type = str(top_msg.get("messagetype") or "")
+                elif data_dir is not None:
+                    chat_dir = await _archived_chat_dir(data_dir, row["id"], str(seeded.get("dir") or ""))
+                    if chat_dir is not None:
+                        top: dict[str, Any] | None = None
+                        with contextlib.suppress(ArchiveUnavailable):
+                            top = await io("history", latest_message, chat_dir, exclude_types=silent)
+                        if top is not None:
+                            last_type = str(top.get("messagetype") or "")
             if last_type == _DELETE_MEMBER:
                 if delete_member_raw is not None:
-                    delete_member_raw[row["id"]] = _activity_snap(row)
+                    snap = _activity_snap(row)
+                    if synthetic_last_id:
+                        snap["synthetic_last_id"] = "1"
+                    delete_member_raw[row["id"]] = snap
                 if ignore_member_removed:
                     fallback = await _resolve_delete_member(
                         row["id"],
@@ -863,9 +892,13 @@ class Board:
             row["seen_at"] = self._seen.get(row["id"])
             row.setdefault("muted", False)
             row.setdefault("mention", None)
-            if self.seed.get(row["id"], {}).get("last_type") == _DELETE_MEMBER:
+            seeded_entry = self.seed.get(row["id"]) or {}
+            if seeded_entry.get("last_type") == _DELETE_MEMBER:
                 self._seeded_delete_member.add(row["id"])
                 self._delete_member_raw[row["id"]] = _activity_snap(row)
+            elif seeded_entry and not seeded_entry.get("last_type") and not seeded_entry.get("last_id"):
+                # Empty lastMessage fell back to `version`: allow bootstrap to replace it if resolved back.
+                self._seeded_delete_member.add(row["id"])
 
     async def archived_label(self, thread_id: str) -> str:
         """The name the archive has for a chat, re-reading the index when it has moved on.
