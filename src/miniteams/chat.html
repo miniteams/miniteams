@@ -2112,7 +2112,14 @@
       const m = JSON.parse(e.data);
       if (m.rows) { onBoard(m); return; }
       if (m.presence) { paintPresence(m.presence); own.paint(m.self); return; }
-      if ("link" in m) { banner.link(m.link); return; }
+      if ("link" in m) {
+        banner.link(m.link);
+        if (m.link === "up" && lag.id && !hist.newer) {
+          lag.retry.reset();
+          if (!hist.pending.has("")) { clearTimeout(lag.ask); hist.catchUp = true; requestHistory(); }
+        }
+        return;
+      }
       if ("setpresence" in m) { own.answered(m); return; }
       // Relayed frames name their chat: those of a chat left since (split) are dropped.
       if ("thread" in m && m.thread !== thread) return;

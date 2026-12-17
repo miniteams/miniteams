@@ -133,3 +133,22 @@ async def test_the_merge_does_not_move_a_reader_scrolled_up(served: Pages, api: 
     await until(chat, f"{IDS}.length === 7", tries=1000)
     assert await chat.evaluate("document.getElementById('list').scrollTop") == 0
     assert await chat.evaluate("document.getElementById('latest').textContent") == "↓ latest (2)"
+
+
+async def test_link_recovery_retries_catch_up_immediately(
+    board: W.Board, served: Pages, api: list[bool]
+) -> None:
+    """When link transitions login → up while catch-up is backed off, the page asks again right away
+    instead of waiting out the remaining backoff."""
+    api[:] = [True] * 4  # initial + 3 retries: backoff reaches 8 s
+    chat = await _open(served)
+    board.set_link("login")
+    await until(chat, "window.__answers.length === 4", tries=1000)
+    # Next scheduled retry is 8 s away; restoring the API and link must catch up within ~1 s.
+    api.clear()
+    recovered = await chat.evaluate("performance.now()")
+    board.set_link("up")
+    await until(chat, f"{IDS}.length === 7 && document.getElementById('lag').hidden", tries=300)
+    answered = await chat.evaluate("window.__answers.at(-1)[0]")
+    assert answered - recovered < 2000
+    assert await chat.evaluate(IDS) == ["1", "2", "3", "4", "5", "6", "7"]
