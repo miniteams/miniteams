@@ -363,6 +363,11 @@ class TokenSource:
         Returns None if unavailable (never prompts)."""
         return self._silent_scope("https://presence.teams.microsoft.com/.default")
 
+    def substrate_token(self) -> str | None:
+        """Silent native Substrate search token (FOCI, no consent): people directory lookup, never Graph.
+        Returns None if unavailable (never prompts)."""
+        return self._silent_scope("https://substrate.office.com/.default")
+
     def _silent_scope(self, scope: str) -> str | None:
         with self._lock:
             self._sync_cache()

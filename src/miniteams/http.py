@@ -43,11 +43,12 @@ def get_with_retry(
     *,
     max_retries: int = _MAX_RETRIES,
     sleep: Callable[[float], None] = time.sleep,
+    **kwargs: Any,
 ) -> httpx.Response:
     """GET honoring `Retry-After` on 429; capped exponential backoff otherwise. Raises on 4xx/5xx
     other than a retryable 429, and after `max_retries` exhausted 429s."""
     for attempt in range(max_retries + 1):
-        resp = client.get(url)
+        resp = client.get(url, **kwargs)
         if resp.status_code != 429 or attempt == max_retries:
             resp.raise_for_status()
             return resp

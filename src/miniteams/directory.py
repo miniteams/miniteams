@@ -469,6 +469,23 @@ class Directory:
         found = {m: self._names.get(_bare(m)) for m in mris}
         return {m: h.name for m, h in found.items() if h is not None and h.rank >= ARCHIVED}
 
+    def list_named(self) -> list[tuple[str, str]]:
+        """All named (mri, name) pairs from names.db merged with unflushed pending entries by (rank, seen)."""
+        empty: list[tuple[str, str, int, int]] = []
+        ranked: dict[str, tuple[str, int, int]] = {
+            mri: (name, rank, seen)
+            for mri, name, rank, seen in self._stored(lambda s: s.list_named_ranked(), empty)
+        }
+        with self._pending_lock:
+            pending = list(self._pending.values())
+        for mri, name, rank, _source, seen in pending:
+            if not name:
+                continue
+            prev = ranked.get(mri)
+            if prev is None or (rank, seen) >= (prev[1], prev[2]):
+                ranked[mri] = (name, rank, seen)
+        return [(mri, row[0]) for mri, row in ranked.items()]
+
     def name_for(self, mri: str) -> str:
         """A label for `mri`: its known name, else the last name a message declared, else "Unknown user"
         (038-AC6); a bot's bare id."""
