@@ -890,7 +890,8 @@ async def test_bootstrap_resolves_empty_last_message_meeting_bumped_by_delete_me
     assert rows_on[meeting]["last_id"] == "1000"
     assert rows_on[meeting]["text"] == "📞 call started"
     assert rows_on[meeting]["unread"] is False
-    assert dm_raw[meeting]["last_activity"] == "2026-12-16T15:56:34Z"
+    assert dm_raw[meeting]["last_activity"] == "2026-12-16T15:56:33Z"
+    assert dm_raw[meeting]["text"] == "👥 member removed"
     assert dm_fb[meeting]["last_activity"] == "2024-03-04T14:32:30Z"
 
     # Shape 2: seeded empty-lastMessage row (2026-12-16 version) is replaced by older resolved row.
@@ -903,7 +904,8 @@ async def test_bootstrap_resolves_empty_last_message_meeting_bumped_by_delete_me
     board_on.replace(rows_on, busy=False, delete_member_raw=dm_raw, delete_member_fallback=dm_fb)
     assert board_on.rows[meeting]["last_activity"] == "2024-03-04T14:32:30Z"
 
-    # Shape 3: bootstrap with ignore_member_removed=False still captures raw so runtime toggle ON sinks it.
+    # Shape 3: bootstrap with ignore_member_removed=False dates row from real DeleteMember (not `version`),
+    # and runtime toggle ON/OFF switches between earlier real message and real DeleteMember.
     dm_raw_off: dict[str, dict[str, str]] = {}
     dm_fb_off: dict[str, dict[str, str]] = {}
     rows_off = await W.bootstrap(
@@ -921,7 +923,8 @@ async def test_bootstrap_resolves_empty_last_message_meeting_bumped_by_delete_me
         {}, quiet_directory, me=ME, seed=seed, data_dir=data_dir, prefs_path=tmp_path / "prefs-off.json"
     )
     board_off.replace(rows_off, busy=False, delete_member_raw=dm_raw_off, delete_member_fallback=dm_fb_off)
-    assert board_off.rows[meeting]["last_activity"] == "2026-12-16T15:56:34Z"
+    assert board_off.rows[meeting]["last_activity"] == "2026-12-16T15:56:33Z"
+    assert board_off.rows[meeting]["text"] == "👥 member removed"
     assert board_off.rows[meeting]["unread"] is False
 
     await board_off.set_pref("ignore_member_removed", True)
@@ -930,8 +933,8 @@ async def test_bootstrap_resolves_empty_last_message_meeting_bumped_by_delete_me
     assert board_off.rows[meeting]["unread"] is False
 
     await board_off.set_pref("ignore_member_removed", False)
-    assert board_off.rows[meeting]["last_activity"] == "2026-12-16T15:56:34Z"
-    assert board_off.rows[meeting]["text"] == ""
+    assert board_off.rows[meeting]["last_activity"] == "2026-12-16T15:56:33Z"
+    assert board_off.rows[meeting]["text"] == "👥 member removed"
     assert board_off.rows[meeting]["unread"] is False
 
 
@@ -987,3 +990,145 @@ async def test_bootstrap_empty_last_message_skips_trailing_receipt_and_control(
     rows = await W.bootstrap([[conv]], quiet_directory, limit=0, me=ME, ignore_member_removed=True)
     assert rows[meeting]["last_activity"] == "2024-03-04T14:32:30Z"
     assert rows[meeting]["last_id"] == "1000"
+
+
+async def test_bootstrap_empty_last_message_uses_real_message_timestamp_even_with_pref_off(
+    quiet_directory: Directory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty lastMessage (e.g. version bumped by marked_read) dates from real message, not version."""
+    meeting = "19:meeting_read_bump@thread.v2"
+    conv = {
+        "id": meeting,
+        "version": 1797507806392,  # 2026-12-17T11:43:26Z (bumped by marked_read)
+        "properties": {"consumptionhorizon": "900;900;0"},
+        "lastMessage": {},
+    }
+    monkeypatch.setattr(
+        W,
+        "fetch_history",
+        lambda *a, **kw: [
+            {
+                "id": "1000",
+                "composetime": "2024-04-30T16:25:33Z",
+                "messagetype": "RichText/Html",
+                "content": "<p>notes</p>",
+                "from": f"https://chat/contacts/{ALICE}",
+                "imdisplayname": "Alice",
+            }
+        ],
+    )
+    rows = await W.bootstrap([[conv]], quiet_directory, limit=0, me=ME, ignore_member_removed=False)
+    row = rows[meeting]
+    assert row["last_activity"] == "2024-04-30T16:25:33Z"
+    assert row["last_id"] == "1000"
+    assert row["sender"] == "Alice"
+    assert row["text"] == "notes"
+    assert row["unread"] is False
+
+
+async def test_bootstrap_truly_empty_meeting_keeps_version_timestamp(
+    quiet_directory: Directory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Brand-new scheduled meeting with no messages keeps its version timestamp and empty last_id."""
+    meeting = "19:meeting_fresh@thread.v2"
+    conv = {"id": meeting, "version": 1797507806392, "properties": {}, "lastMessage": {}}
+    monkeypatch.setattr(W, "fetch_history", lambda *a, **kw: [])
+    rows = await W.bootstrap([[conv]], quiet_directory, limit=0, me=ME, ignore_member_removed=False)
+    row = rows[meeting]
+    assert row["last_activity"] == "2026-12-17T11:43:26Z"
+    assert row["last_id"] == ""
+    assert row["unread"] is False
+
+
+async def test_mark_read_skips_teams_put_when_already_read_and_no_mention(
+    quiet_directory: Directory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Board.mark_read is idempotent when read_id already covers last_id (and no uncleared mention)."""
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(W, "mark_read", lambda s, tok, tid, mid: calls.append((tid, mid)))
+    rows = {
+        CHAT: {
+            "id": CHAT,
+            "label": "Read chat",
+            "last_activity": "2024-04-30T16:25:33Z",
+            "last_id": "1000",
+            "read_id": "1000",
+            "unread": False,
+            "mention": None,
+        },
+        OFFBOARD: {
+            "id": OFFBOARD,
+            "label": "Mentioned chat",
+            "last_activity": "2024-04-30T16:25:33Z",
+            "last_id": "1000",
+            "read_id": "1000",
+            "unread": False,
+            "mention": {
+                "kind": "me",
+                "by": "Alice",
+                "text": "@you",
+                "at": "2026-12-17T10:00:00Z",
+                "msg_id": "900",
+            },
+        },
+    }
+    board = W.Board(rows, quiet_directory)
+    # Already read with no mention: no Teams PUT.
+    assert await board.mark_read(CHAT) is True
+    assert calls == []
+    # Already read up to last_id, but has an edit-added mention: must still PUT to clear mention.
+    assert await board.mark_read(OFFBOARD) is True
+    assert calls == [(OFFBOARD, "1000")]
+    # Unread chat (read_id < last_id): must PUT.
+    board.rows[CHAT]["last_id"] = "2000"
+    assert await board.mark_read(CHAT) is True
+    assert calls == [(OFFBOARD, "1000"), (CHAT, "2000")]
+    # Unknown read_id (""): must still PUT.
+    board.rows[CHAT]["read_id"] = ""
+    assert await board.mark_read(CHAT) is True
+    assert calls == [(OFFBOARD, "1000"), (CHAT, "2000"), (CHAT, "2000")]
+
+
+async def test_runtime_toggle_on_empty_last_message_preserves_unread_false(
+    quiet_directory: Directory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """H1: toggling ignore_member_removed True at runtime keeps unread=False on empty-lastMessage meetings."""
+    meeting = "19:meeting_toggle_unread@thread.v2"
+    conv = {
+        "id": meeting,
+        "version": 1797507806392,
+        "properties": {"consumptionhorizon": "900;900;0"},  # older than fallback message id 1000
+        "lastMessage": {},
+    }
+    history = [
+        {"id": "1000", "composetime": "2024-03-04T14:32:30Z", "messagetype": "Event/Call", "content": ""},
+        {"id": "2000", "composetime": "2026-12-16T15:56:33Z", "messagetype": DEL, "content": ""},
+    ]
+    monkeypatch.setattr(W, "fetch_history", lambda *a, **kw: history)
+    dm_raw: dict[str, dict[str, str]] = {}
+    dm_fb: dict[str, dict[str, str]] = {}
+    rows = await W.bootstrap(
+        [[conv]],
+        quiet_directory,
+        limit=0,
+        me=ME,
+        ignore_member_removed=False,
+        delete_member_raw=dm_raw,
+        delete_member_fallback=dm_fb,
+    )
+    board = W.Board({}, quiet_directory, me=ME, prefs_path=tmp_path / "prefs.json")
+    board.replace(rows, busy=False, delete_member_raw=dm_raw, delete_member_fallback=dm_fb)
+    assert board.rows[meeting]["unread"] is False
+
+    await board.set_pref("ignore_member_removed", True)
+    assert board.rows[meeting]["last_activity"] == "2024-03-04T14:32:30Z"
+    assert board.rows[meeting]["unread"] is False
+
+
+async def test_prune_preserves_live_touched_row_with_older_timestamp(quiet_directory: Directory) -> None:
+    """L2: Board.prune keeps threads touched live during fill even if their timestamp predates `started`."""
+    board = W.Board({}, quiet_directory, me=ME)
+    await board.on_event(_msg_event(CHAT, "2026-06-01T10:00:00Z", "Text", msg_id="100", content="late event"))
+    dropped = board.prune(keep=set(), newer_than="2026-12-17T12:00:00Z")
+    assert dropped == 0
+    assert CHAT in board.rows

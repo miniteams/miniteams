@@ -85,7 +85,7 @@ def _version_iso(conv: dict[str, Any]) -> str:
 
 
 def last_activity(conv: dict[str, Any]) -> str:
-    """ISO-Z timestamp of the conversation's newest message ('' if none known)."""
+    """ISO-Z timestamp of the newest message, else `version` (any thread update; '' if none)."""
     last = conv.get("lastMessage") or {}
     when = last.get("originalarrivaltime") or last.get("composetime") or ""
     return str(when) if when else _version_iso(conv)
