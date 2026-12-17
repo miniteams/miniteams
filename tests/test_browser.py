@@ -6,6 +6,7 @@ Run: `uv run --with playwright pytest tests/test_browser.py` (playwright stays o
 import asyncio
 import base64
 import json
+import re
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -3321,3 +3322,60 @@ async def test_every_chip_toggles_with_its_own_key(
         await page.locator(f'[data-id="1"] .picker [data-fav="{fav}"]').click()
     await _until(calls, len(keys) + 2)
     assert calls[len(keys) :] == [("react", T, "1", _PARROT, True), ("react", T, "1", "1f98a_foxface", False)]
+
+
+# Keeps the 30 s row clock's callback as window.__tick, so a test fires it without waiting.
+_CATCH_TICK = (
+    "const _si = window.setInterval;"
+    "window.setInterval = (f, ms, ...a) => { if (ms === 30000) window.__tick = f; return _si(f, ms, ...a); };"
+)
+
+
+async def test_widget_clock_tick_refreshes_times_without_rebuilding_the_list(widget: Widget) -> None:
+    """The 30 s tick rewrites the row times in place: a rebuild per tick leaves thousands of dead nodes
+    that QtWebEngine's GC lets pile up to gigabytes in the native widget."""
+    mention = {"kind": "me", "by": "Ann Lee", "text": "hi", "at": _at(2), "edited": True, "msg_id": "2"}
+    widget.board.rows[T] |= {"mention": mention}
+
+    async def catch(context: BrowserContext) -> None:
+        await context.add_init_script(_CATCH_TICK)
+
+    widget.page = await widget.pages.open("/", prepare=catch)
+    page = await widget.load(False)
+    await page.wait_for_function("typeof window.__tick === 'function'")
+    await page.evaluate(
+        "() => { window.__li = document.querySelector('#rows > li');"
+        " for (const s of document.querySelectorAll('#rows .when, #rows .tag > i'))"
+        " s.textContent = 'stale'; }"
+    )
+    await page.evaluate("window.__tick()")
+    assert await page.evaluate(
+        "window.__li === document.querySelector('#rows > li') && window.__li.isConnected"
+    )
+    assert re.fullmatch(r"now|\d+[mhd]", await page.locator("#rows .when").inner_text())
+    assert re.fullmatch(
+        r" · edited (now|\d+[mhd])", await page.locator("#rows .tag > i").text_content() or ""
+    )
+
+
+async def test_widget_broadcast_rebuilds_only_the_rows_that_changed(widget: Widget) -> None:
+    """A broadcast keeps the row elements whose data did not change and rebuilds the one that did."""
+    for i in (2, 3):
+        widget.board.rows[f"19:r{i}@thread.v2"] = row(
+            f"19:r{i}@thread.v2", f"Row {i}", _at(i), last_id=str(i)
+        )
+    page = await widget.load(False)
+    await page.evaluate(
+        "window.__kept = new Map([...document.querySelectorAll('#rows > li[data-id]')]"
+        ".map(li => [li.dataset.id, li]))"
+    )
+    frames = await page.evaluate("window.__frames.filter(f => 'rows' in f).length")
+    widget.board.rows["19:r2@thread.v2"]["text"] = "changed"
+    widget.board.broadcast()
+    await page.wait_for_function(f"window.__frames.filter(f => 'rows' in f).length > {frames}")
+    same = await page.evaluate(
+        "Object.fromEntries([...window.__kept]"
+        ".map(([id, li]) => [id, li === document.querySelector(`li[data-id='${id}']`)]))"
+    )
+    assert same == {T: True, "19:r3@thread.v2": True, "19:r2@thread.v2": False}
+    assert "changed" in await page.locator('li[data-id="19:r2@thread.v2"] .prev').inner_text()

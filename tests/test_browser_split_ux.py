@@ -1028,8 +1028,7 @@ _CATCH_TICK = (
 
 
 async def test_the_clock_tick_refreshes_row_times_without_rebuilding_the_list(split: Split) -> None:
-    """The 30 s tick rewrites each row's time in place: a rebuild per tick leaves thousands of dead
-    nodes that QtWebEngine's GC lets pile up to gigabytes."""
+    """The 30 s tick rewrites each row's time in place instead of rebuilding the list."""
     page = await split.open(init=_CATCH_TICK)
     await until(page, "typeof window.__tick === 'function'")
     before = await page.evaluate(
@@ -1044,3 +1043,37 @@ async def test_the_clock_tick_refreshes_row_times_without_rebuilding_the_list(sp
     )
     times = await page.locator("#rows .ago").all_inner_texts()
     assert len(times) == before and all(re.fullmatch(r"now|\d+[mhd]", t) for t in times)
+
+
+async def test_a_broadcast_rebuilds_only_the_rows_that_changed(split: Split) -> None:
+    """Kept row elements survive a broadcast; the changed row is rebuilt, and one Tab stop remains."""
+    page = await split.open()
+    await page.evaluate(
+        "window.__kept = new Map([...document.querySelectorAll('#rows > li[data-id]')]"
+        ".map(li => [li.dataset.id, li]))"
+    )
+    split.fake.rows[4]["text"] = "changed"
+    split.fake.broadcast()
+    await until(page, "window.__frames.filter(f => 'rows' in f).length >= 2")
+    rebuilt = await page.evaluate(
+        "[...window.__kept].filter(([id, li]) => li !== document.querySelector(`#rows li[data-id='${id}']`))"
+        ".map(([id]) => id)"
+    )
+    assert rebuilt == [_id(4)]
+    assert "changed" in await page.locator(f'#rows li[data-id="{_id(4)}"] .prev').inner_text()
+    assert await page.locator('#rows [tabindex="0"]').count() == 1
+
+
+async def test_a_kept_row_gives_up_the_tab_stop_when_a_newer_row_takes_the_top(split: Split) -> None:
+    """With the current chat filtered out, the Tab stop is the top row's: a row moving above it takes the
+    stop, and the kept row it came from must not keep a second one."""
+    page = await split.open()
+    await page.locator("#filter").fill("chat 01")
+    await until(page, "document.querySelectorAll('#rows li[data-id]').length === 2")
+    split.fake.rows[11]["last_activity"] = (_NOW + timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+    split.fake.broadcast()
+    await until(page, f"document.querySelector('#rows li[data-id]').dataset.id === {_id(11)!r}")
+    stops = await page.locator('#rows [tabindex="0"]').evaluate_all(
+        "ns => ns.map(n => n.closest('li').dataset.id)"
+    )
+    assert stops == [_id(11)]

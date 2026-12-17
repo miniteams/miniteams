@@ -124,7 +124,7 @@
 <div id="spin" class="spin" hidden title="loading the live list…"></div>
 <script>
 (() => {
-  // ui.js defines store keep q pref el hue initials wsUrl signIn dial backoff isSeen mentioned kind rowTitle ago foldText filters named marked mentionLine preview likeTitle focusIn itemKey itemOf rowActions sectionList linkBanner ownStatus caret firstLine completion insertText formatBar imageQueue sendQueue
+  // ui.js defines store keep q pref el hue initials wsUrl signIn dial backoff isSeen mentioned kind rowTitle ago foldText filters named marked mentionLine preview likeTitle focusIn itemKey itemOf placeItems rowCache rowActions sectionList linkBanner ownStatus caret firstLine completion insertText formatBar imageQueue sendQueue
   /* ui.js */
   const $rows = document.getElementById("rows"), $empty = document.getElementById("empty"),
         $tabs = document.getElementById("tabs"), $banner = document.getElementById("banner"),
@@ -350,12 +350,11 @@
     document.body.classList.toggle("compact", !avatars);
     rows.sort((a, b) => (a.last_activity < b.last_activity) - (a.last_activity > b.last_activity));
     renderHeader();
-    // Rebuilt on every broadcast: the keyboard focus moves to the same control of the new row.
+    // A rebuilt or moved row loses the focus: it returns to the same control of that row.
     const f = document.activeElement, fk = $rows.contains(f) ? f.dataset.k : undefined, fid = fk && itemKey(f.closest("li"));
-    const shown = pick();
-    const items = secs.items({ shown, query, actions, sel, row: (r) => {
+    const shown = pick(), reuse = rowsKept((r) => {
       const m = mentioned(r), k = kind(r.id);
-      const li = el("li", (r.unread ? "unread " : "") + ((isSeen(r) || r.muted) && !m ? "seen " : "") + (r.id === sel ? "sel " : "") + (m ? "mention " + r.mention.kind : ""));
+      const li = el("li", (r.unread ? "unread " : "") + ((isSeen(r) || r.muted) && !m ? "seen " : "") + (m ? "mention " + r.mention.kind : ""));
       li.dataset.id = r.id;
       li.style.setProperty("--stripe", `hsl(${hue(r.id)} 62% 55%)`);
       if (avatars) {
@@ -395,13 +394,15 @@
       prev.onmouseenter = () => { prev.title = prev.scrollWidth > prev.clientWidth ? prev.textContent : ""; };
       li.append(name, meta, prev, ind, ...menu);
       return li;
-    } });
+    });
+    // Everything a row shows but the selection, set below; a row with its menu open is always rebuilt, as its menu is.
+    const items = secs.items({ shown, query, actions, sel, row: (r) => reuse(r,
+      actions.opened() === r.id ? null : JSON.stringify([r, query, avatars, meName])) });
+    for (const li of items) if (li.dataset.id !== undefined) li.classList.toggle("sel", li.dataset.id === sel);
     // The rows move around the composer, never the composer: detaching it would drop its focus
     // and abort an IME composition in progress.
     const at = items.findIndex((li) => li.dataset.id === replyTo);
-    for (const n of [...$rows.children]) if (n !== $composer) n.remove();
-    if (at < 0) { $composer.remove(); $rows.append(...items); }
-    else { if (!$composer.isConnected) $rows.append($composer); $composer.before(...items.slice(0, at + 1)); $composer.after(...items.slice(at + 1)); }
+    placeItems($rows, at < 0 ? items : [...items.slice(0, at + 1), $composer, ...items.slice(at + 1)], $composer);
     imgs.render();
     sends.draw($lines, replyTo, sends.list(replyTo));
     $err.textContent = errors.get(replyTo) || "";
@@ -413,6 +414,7 @@
     $empty.hidden = items.length > 0;
   };
 
+  const rowsKept = rowCache();
   const secs = sectionList({ view: "widget", list: $rows, send, render: () => render(), select: (k) => { sel = k; }, filter: $q });
   const actions = rowActions($rows, () => render(), send, secs);
   const $composer = el("li", "composer"), $reply = el("textarea"), $err = el("small"), $pop = el("div"), $imgs = el("div", "imgs"), $lines = el("div", "qlines");
@@ -583,7 +585,12 @@
     publish(); renderHeader(); fetchSounds();
   });
   signIn.then(connect);
-  setInterval(render, CLOCK_TICK_MS);
+  // Text only: a full rebuild every tick leaves thousands of dead nodes that QtWebEngine's GC lets pile up to GBs.
+  setInterval(() => {
+    const put = (n, t) => { if (n.textContent !== t) n.textContent = t; };  // an unchanged label makes no node
+    for (const s of $rows.querySelectorAll(".when")) put(s, ago(s.title));
+    for (const i of $rows.querySelectorAll(".tag > i")) put(i, " · edited " + ago(i.parentNode.title));
+  }, CLOCK_TICK_MS);
 })();
 </script>
 </body>

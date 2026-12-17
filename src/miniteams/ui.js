@@ -324,9 +324,35 @@
   };
 
   // A list item is a chat row (`data-id`) or a section header (`data-sid`, "" for Other, spec 026); its
-  // key is the row id, or "§" and the section id. Rows are rebuilt on every broadcast: keys find them again.
+  // key is the row id, or "§" and the section id. A render rebuilds the rows that changed: keys find them again.
   const itemKey = (li) => li?.dataset.id ?? (li?.dataset.sid !== undefined ? "§" + li.dataset.sid : undefined);
   const itemOf = (list, key) => key ? list.querySelector(key[0] === "§" ? `li[data-sid="${CSS.escape(key.slice(1))}"]` : `li[data-id="${CSS.escape(key)}"]`) : null;
+  // `items` in `list`, in order, moving only what is out of place: an emptied list loses its scroll.
+  // `pin` never moves at all: a move aborts its IME composition.
+  const placeItems = (list, items, pin = null) => {
+    const want = new Set(items);
+    for (const n of [...list.children]) if (!want.has(n)) n.remove();
+    let at = list.firstElementChild;
+    for (const n of items) {
+      if (n === pin && pin.parentNode === list) at = pin.nextElementSibling;
+      else if (n === at) at = at.nextElementSibling;
+      else list.insertBefore(n, at);
+    }
+  };
+  // Once per render: the kept `li` while `sig` (all the row shows) is unchanged, else `build(r)`; null `sig` builds.
+  // Every rebuilt row is garbage, which QtWebEngine's GC lets pile up to gigabytes on a busy list.
+  const rowCache = () => {
+    let kept = new Map();
+    return (build) => {
+      const was = kept;
+      kept = new Map();
+      return (r, sig) => {
+        const old = sig === null ? undefined : was.get(r.id), li = old && old[0] === sig ? old[1] : build(r);
+        if (sig !== null) kept.set(r.id, [sig, li]);
+        return li;
+      };
+    };
+  };
 
   // A row's actions: 👁 (Teams' read, seen on every device) inline, the private seen, the mute and the
   // section behind ⋯; a section header's ⋯ manages the section (spec 026). One menu open at a time, kept
@@ -451,7 +477,8 @@
         btn(null, "Delete…", "delete", to("delete"))];
     });
     // A redraw would move the name box and cancel an IME composition, or drop a drag's source: the page waits for their end.
-    return Object.assign(row, { head, held: () => secs.dragging() || (composing && document.activeElement === typed) });
+    // opened: the key whose menu is open, "" when none.
+    return Object.assign(row, { head, opened: () => open, held: () => secs.dragging() || (composing && document.activeElement === typed) });
   };
 
   // The list's sections (spec 026), from the board frame only: a change shows once the server broadcasts

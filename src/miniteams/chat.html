@@ -381,7 +381,7 @@
 </div>
 <script>
 (() => {
-  // ui.js defines store keep q pref el hue initials wsUrl signIn dial backoff isSeen mentioned kind rowTitle ago foldText filters named marked mentionLine preview likeTitle focusIn itemKey itemOf rowActions sectionList linkBanner ownStatus caret firstLine completion insertText formatBar imageQueue sendQueue
+  // ui.js defines store keep q pref el hue initials wsUrl signIn dial backoff isSeen mentioned kind rowTitle ago foldText filters named marked mentionLine preview likeTitle focusIn itemKey itemOf placeItems rowCache rowActions sectionList linkBanner ownStatus caret firstLine completion insertText formatBar imageQueue sendQueue
   /* ui.js */
   let thread = null;
   try { thread = decodeURIComponent(location.pathname.slice("/chat/".length)); } catch (e) {}
@@ -1788,10 +1788,8 @@
     : browser ? () => send({ open: r.id, web: true }) : null;
   const rowOf = (r) => {
     const m = mentioned(r), dm = kind(r.id) === "dm";
-    const li = el("li", (r.unread ? "unread " : "") + ((isSeen(r) || r.muted) && !m ? "seen " : "") + (r.id === thread ? "cur " : "")
-      + (r.id === sel ? "sel " : "") + (m ? "mention " + r.mention.kind : ""));
+    const li = el("li", (r.unread ? "unread " : "") + ((isSeen(r) || r.muted) && !m ? "seen " : "") + (m ? "mention " + r.mention.kind : ""));
     li.dataset.id = r.id;
-    if (r.id === thread) li.setAttribute("aria-current", "page");
     li.style.setProperty("--stripe", `hsl(${hue(r.id)} 62% 55%)`);
     if (pref("avatars") !== "0") {
       const av = el("div", "rav" + (dm ? " round" : ""), initials(rowTitle(r)));
@@ -1822,11 +1820,12 @@
     li.append(name, meta, likeTitle(preview(r, el("span", "prev truncate"), meName), name), ind, ...menu);
     return li;
   };
+  const rowsKept = rowCache();
   const secs = sectionList({ view: "chat", list: $rows, send, render: () => renderRows(), select: (k) => { sel = k; }, filter: $filter });
   const actions = rowActions($rows, () => renderRows(), send, secs);
   const renderRows = () => {
     if (!split || actions.held()) return;
-    // Rebuilt on every broadcast: the keyboard focus moves to the same control of the new list.
+    // A rebuilt or moved row loses the focus: it returns to the same control of that row.
     const f = $side.contains(document.activeElement) ? document.activeElement : null;
     const fk = f?.dataset.k, fid = itemKey(f?.closest("#rows > li"));
     rows.sort((a, b) => (a.last_activity < b.last_activity) - (a.last_activity > b.last_activity));
@@ -1860,8 +1859,17 @@
     }));
     $more.hidden = !moreOpen;
     const shown = rows.filter((r) => filters[tab](r) && named(r, query));
-    $rows.replaceChildren(...secs.items({ shown, query, row: rowOf, actions, sel }));
-    for (const h of $rows.querySelectorAll(".shead")) h.tabIndex = -1;
+    // Everything a row shows but the selection and the current chat, set below (highlight() moves `sel` on its own);
+    // a row with its menu open is always rebuilt, as its menu is.
+    const reuse = rowsKept(rowOf), avatars = pref("avatars") !== "0";
+    const row = (r) => reuse(r, actions.opened() === r.id ? null : JSON.stringify([r, query, avatars, meName]));
+    placeItems($rows, secs.items({ shown, query, row, actions, sel }));
+    for (const li of $rows.querySelectorAll(":scope > li[data-id]")) {
+      li.classList.toggle("sel", li.dataset.id === sel);
+      li.classList.toggle("cur", li.dataset.id === thread);
+      if (li.dataset.id === thread) li.setAttribute("aria-current", "page"); else li.removeAttribute("aria-current");
+    }
+    for (const h of $rows.querySelectorAll(".name, .shead")) h.tabIndex = -1;  // a kept row may hold the last Tab stop
     const stop = $rows.querySelector("li.sel") || $rows.querySelector("li.cur") || $rows.firstElementChild;
     if (stop) stop.querySelector(".name, .shead").tabIndex = 0;
     $nochat.textContent = query ? `no chat matches «${$filter.value.trim()}»` : EMPTY[tab];
@@ -2080,8 +2088,8 @@
       reveal = id !== thread;
       switchTo(id, false);
     });
-    // Text only: a full rebuild every tick leaves ~8k dead nodes that QtWebEngine's GC lets pile up to GBs.
-    setInterval(() => { for (const s of $rows.querySelectorAll(".ago")) s.textContent = ago(s.title); }, CLOCK_TICK_MS);
+    // Text only, and only a label that changed: a rebuild per tick would churn thousands of nodes.
+    setInterval(() => { for (const s of $rows.querySelectorAll(".ago")) { const t = ago(s.title); if (s.textContent !== t) s.textContent = t; } }, CLOCK_TICK_MS);
   };
 
   // After a drop, or frames the server dropped (`gap`): the reader scrolled up gets the page around
