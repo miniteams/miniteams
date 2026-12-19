@@ -1,3 +1,3 @@
-"""miniteams — personal read-only Teams real-time message dump CLI."""
+"""miniteams: personal Microsoft Teams client over unofficial endpoints."""
 
 __version__ = "0.0.1"

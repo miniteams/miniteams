@@ -1,9 +1,9 @@
 # miniteams
 
-Personal CLI that authenticates as the signed-in user and dumps incoming Microsoft Teams chat
-messages to stdout in real time — over the same outbound **Trouter** channel the official client
-uses. No inbound endpoint, no polling. Reading is the core; it can also **send** (default target:
-your own Notes) and **dump** a conversation's history.
+Personal Microsoft Teams client for your own account, over the same outbound **Trouter** channel
+the official client uses: no inbound endpoint, no polling. One CLI streams your chats live, keeps a
+resumable local archive, serves a local chat page and an MCP server for agents, sends, edits and
+reacts as you, manages private group chats, and transcribes the calls you join.
 
 Inspired by [`EionRobb/purple-teams`](https://github.com/EionRobb/purple-teams) (transport +
 framing) and [`Gerenios/AADInternals`](https://github.com/Gerenios/AADInternals) (token tricks).
@@ -13,9 +13,17 @@ framing) and [`Gerenios/AADInternals`](https://github.com/Gerenios/AADInternals)
 
 ## Status
 
-Working. Auth (device-code, or browser), live `stream` (messages, reactions, attachments,
-auto-reconnect), `chats` (recent conversations, date-window filter), `dump` (history backfill,
-`--jsonl`), and `send` are all implemented.
+Working, in daily use. Commands:
+
+- Read: `login` (device code or browser), `stream` (live messages, reactions, attachments,
+  auto-reconnect), `chats`, `dump` (history, `--jsonl`), `watch` (one JSON line per matching live
+  event), `emojis`, `people`, `names`.
+- Write, as you: `send`, `update`, `react`, `typing`, `chat` (create, rename, add and remove members of
+  private group chats).
+- `archive`: resumable local archive of chats, meetings and media; `--live` keeps it current.
+- `follow`: live text transcript of the calls you join, speech to text running locally.
+- `web`: local chat list and chat pages; `widget`: the same list in a desktop window with a tray icon.
+- `mcp`: reading and writing as MCP tools over stdio, for an agent.
 
 ## Setup
 
@@ -194,16 +202,16 @@ fix and archives without the trigger; no other command needs them.
 - The follower is you: it joins as your account, inside your one participant entry.
 - Up to 4 people talking at once: a 5th talking over 4 others is lost (server limit).
 - Only calls joined after the trigger starts: a call already running sends no push to replay.
-- Text only. From end of speech to line written: median ~1 s, p90 under 2 s in the live runs (spec 044).
+- Text only. From end of speech to line written: median ~2 s (2.0 to 2.5 s), p90 2.6 to 3.6 s in the live runs
+  (spec 044).
 - Protocol breakage: a failed join is logged (`follow_join_failed`, its cause) and written in the header
   (`"join": "failed"`, `error`); `--capture` is the diagnostic.
 
 `follow --capture DIR` is a debug tool for protocol breakage: each follower the trigger starts writes under
 `DIR/<call>/<endpoint>/`, one directory per join (a retry or a re-attach gets its own), the call's RTP
 headers and **payloads** (so the audio, `ssrc-<n>.pay`), RTCP arrivals, its
-Trouter callbacks (diagnosis headers only) and every SDP, SRTP keys redacted, in the layout grill-room's S18
-`analyze.py` reads. Under the archiver, set `MINITEAMS_FOLLOW_CAPTURE=DIR` instead: the trigger passes it on
-each follower's command line.
+Trouter callbacks (diagnosis headers only) and every SDP, SRTP keys redacted. Under the archiver, set
+`MINITEAMS_FOLLOW_CAPTURE=DIR` instead: the trigger passes it on each follower's command line.
 Delete it after use; without it nothing but text is written.
 
 `dump --jsonl` emits one full-detail record per message (raw resource + resolved sender/thread
@@ -606,9 +614,10 @@ missing messages; an edit missed meanwhile stays at the stored version.
 Tokens cache under `~/.config/miniteams/` (`0600`); re-runs are silent until the refresh
 token expires. Downloaded media (from `stream`) lives under `~/.cache/miniteams/media/`.
 
-> **send writes to real chats as you.** Default target is `48:notes` (your own Notes), but
-> `--thread` can post anywhere. `typing` shows your indicator the same way. The rest of the tool is
-> read-only.
+> **Writes go to real chats as you.** `send` defaults to `48:notes` (your own Notes), but
+> `--thread` can post anywhere. `update`, `react`, `typing`, `chat`, the `web` UI and the MCP write
+> tools act on real chats too. `web` also marks chats read in Teams (on by default) and sets you Away
+> when idle, and `follow` joins calls as you.
 
 ## Config
 
