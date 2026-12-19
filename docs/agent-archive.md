@@ -96,7 +96,7 @@ live-delivered copies.
 
 ```bash
 sqlite3 data/index.db \
-  "select id, label from chats where label like '%COPS%' order by label;"
+  "select id, label from chats where label like '%Ops%' order by label;"
 ```
 
 ### Dump one channel as text (the workhorse)
@@ -330,8 +330,8 @@ limit?)` scans both kinds of spoken transcript, case and accents ignored, newest
 - **Quoted replies duplicate text.** Teams inlines the quoted message in the reply's HTML, so a
   keyword can match twice, dated at the reply. Dedupe on the leading quoted block before counting
   first occurrences.
-- **`composetime` is UTC**; the humans are Europe/Paris. A 19:24Z message is a 21:24 local one —
-  matters when correlating with "hier soir".
+- **`composetime` is UTC**: at UTC+1, a 19:24Z message is a 20:24 local one, which matters when
+  correlating with "last night".
 - **Threading is flat.** No parent id: reply context comes from the inlined quote and adjacency.
 - **Meeting chats** are `19:meeting_<base64>@thread.v2` — the chat of a recurring meeting, mostly
   agenda + follow-ups, distinct from the standing channel on the same topic. Check both.

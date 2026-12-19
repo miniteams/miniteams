@@ -1029,7 +1029,7 @@ def cmd_chat_rename(settings: Settings, args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="miniteams",
-        description="Read-only CLI that streams live Microsoft Teams chat events.",
+        description="Personal Microsoft Teams client: stream, archive, send, MCP, web UI, meeting follower.",
         allow_abbrev=False,
     )
     login_mode = parser.add_mutually_exclusive_group()
