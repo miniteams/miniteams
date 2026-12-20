@@ -50,3 +50,4 @@
 | [046](046-markdown-tables.md) | Markdown tables | shipped |
 | [047](047-filter-member-removed.md) | Filter out member removed events from chat list activity | shipped |
 | [048](048-group-chat-management.md) | Create and manage named private group chats | shipped |
+| [049](049-mcp-send-media.md) | Send inline images and file attachments via MCP | shipped |

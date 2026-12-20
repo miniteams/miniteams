@@ -8,10 +8,12 @@ by live trials on a test chat (spec 025).
 
 import contextlib
 import json
+import os
 import re
+import stat
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 from urllib.parse import quote, urlsplit
 
@@ -68,6 +70,97 @@ def _ok(resp: httpx.Response, action: str) -> Any:
             f"{action} failed: HTTP {resp.status_code} {reason}"[:300], request=resp.request, response=resp
         )
     return resp.json() if resp.content else {}
+
+
+def _open_nofollow(
+    path: Path,
+    *,
+    deny_dirs: frozenset[tuple[int, int]] = frozenset(),
+    deny_files: frozenset[tuple[int, int]] = frozenset(),
+) -> BinaryIO:
+    """Open a canonicalized absolute regular file walking components with O_NOFOLLOW."""
+    parts = path.parts
+    label = path.name or str(path)
+    if not path.is_absolute() or len(parts) < 2:
+        raise ValueError(f"{label}: not a regular file")
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    dir_flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec
+    file_flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | cloexec
+    dfd = -1
+    try:
+        dfd = os.open(parts[0], dir_flags)
+        for part in parts[1:-1]:
+            nxt = os.open(part, dir_flags, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nxt
+            if deny_dirs:
+                st = os.fstat(dfd)
+                if (st.st_dev, st.st_ino) in deny_dirs:
+                    raise ValueError(f"path is not allowed: {label}")
+        if not stat.S_ISREG(os.lstat(parts[-1], dir_fd=dfd).st_mode):
+            raise ValueError(f"{label}: not a regular file")
+        fd = os.open(parts[-1], file_flags, dir_fd=dfd)
+    except OSError as exc:
+        raise ValueError(f"{label}: {exc.strerror or exc}") from exc
+    finally:
+        if dfd >= 0:
+            os.close(dfd)
+    fh = os.fdopen(fd, "rb")
+    try:
+        st = os.fstat(fh.fileno())
+    except OSError as exc:
+        fh.close()
+        raise ValueError(f"{label}: {exc.strerror or exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        fh.close()
+        raise ValueError(f"{label}: not a regular file")
+    if deny_files and (st.st_dev, st.st_ino) in deny_files:
+        fh.close()
+        raise ValueError(f"path is not allowed: {label}")
+    return fh
+
+
+def open_regular(
+    path: Path,
+    *,
+    nofollow: bool = False,
+    deny_dirs: frozenset[tuple[int, int]] = frozenset(),
+    deny_files: frozenset[tuple[int, int]] = frozenset(),
+) -> BinaryIO:
+    """`path` opened for reading if it is a regular file; ValueError for anything else."""
+    if nofollow:
+        return _open_nofollow(path, deny_dirs=deny_dirs, deny_files=deny_files)
+    try:
+        # A FIFO or a device would block or never end (/dev/zero): refused before the open.
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise ValueError(f"{path.name}: not a regular file")
+        # Non-blocking and re-checked on the fd: a swap to a FIFO after the stat cannot hang us.
+        fh = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb")
+    except OSError as exc:
+        raise ValueError(f"{path.name}: {exc.strerror or exc}") from exc
+    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+        fh.close()
+        raise ValueError(f"{path.name}: not a regular file")
+    return fh
+
+
+def read_image(
+    path: Path,
+    limit: int,
+    *,
+    nofollow: bool = False,
+    deny_dirs: frozenset[tuple[int, int]] = frozenset(),
+    deny_files: frozenset[tuple[int, int]] = frozenset(),
+) -> bytes:
+    """A regular file's bytes, at most `limit`; ValueError for anything else."""
+    with open_regular(path, nofollow=nofollow, deny_dirs=deny_dirs, deny_files=deny_files) as fh:
+        try:
+            data = fh.read(limit + 1)  # a file growing past the cap is caught too
+        except OSError as exc:
+            raise ValueError(f"{path.name}: {exc.strerror or exc}") from exc
+    if len(data) > limit:
+        raise ValueError(f"{path.name}: over {limit >> 20} MiB")
+    return data
 
 
 def check_files(files: list[tuple[str, int]]) -> None:
