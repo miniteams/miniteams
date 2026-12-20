@@ -4,7 +4,6 @@ import argparse
 import contextlib
 import json
 import os
-import stat
 import sys
 from collections.abc import Callable
 from datetime import UTC
@@ -16,6 +15,8 @@ import structlog
 from ._io import force_blocking_stdout
 from .auth import AuthUnavailable, acquire_aad_token
 from .config import Settings
+from .files import open_regular as _open_regular
+from .files import read_image as _read_image
 from .logging import setup_logging
 from .send import NOTES_THREAD, valid_reaction_key
 from .skype import exchange_skype_token, persist_skype_token
@@ -74,34 +75,6 @@ def cmd_handshake(settings: Settings, args: argparse.Namespace) -> int:
     print(f"connectparams: {sorted(info['connectparams'])}")
     print(f"sessionId:     {session_id}")
     return 0
-
-
-def _open_regular(path: Path) -> BinaryIO:
-    """`path` opened for reading if it is a regular file; ValueError for anything else."""
-    try:
-        # A FIFO or a device would block or never end (/dev/zero): refused before the open.
-        if not stat.S_ISREG(os.stat(path).st_mode):
-            raise ValueError(f"{path.name}: not a regular file")
-        # Non-blocking and re-checked on the fd: a swap to a FIFO after the stat cannot hang us.
-        fh = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb")
-    except OSError as exc:
-        raise ValueError(f"{path.name}: {exc.strerror or exc}") from exc
-    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-        fh.close()
-        raise ValueError(f"{path.name}: not a regular file")
-    return fh
-
-
-def _read_image(path: Path, limit: int) -> bytes:
-    """A regular file's bytes, at most `limit`; ValueError for anything else."""
-    with _open_regular(path) as fh:
-        try:
-            data = fh.read(limit + 1)  # a file growing past the cap is caught too
-        except OSError as exc:
-            raise ValueError(f"{path.name}: {exc.strerror or exc}") from exc
-    if len(data) > limit:
-        raise ValueError(f"{path.name}: over {limit >> 20} MiB")
-    return data
 
 
 def cmd_send(settings: Settings, args: argparse.Namespace) -> int:

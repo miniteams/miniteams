@@ -4,7 +4,9 @@ stdout carries protocol lines only; logs go to stderr (see `logging`). One reque
 """
 
 import asyncio
+import contextlib
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -15,18 +17,19 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import chain
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, BinaryIO
 
 import httpx
 import structlog
 
 from . import __version__
+from . import images as _images
 from .archive import RefreshingToken
 from .archive_store import chat_dir_name, find_chat_dir, open_untouched, read_chats, read_meta, search_chat
 from .auth import AuthExpired, AuthUnavailable, TokenSource, self_mri, token_source
 from .card_refresh import _BUSY_TIMEOUT, CardRefresher, Cards, CardStore
 from .chats import chat_kind, is_system, last_activity, parse_when
-from .compose import render_outgoing
+from .compose import holds_mention, render_outgoing
 from .config import Settings
 from .directory import Directory, member_label, sender_name, unknown
 from .drafts import (
@@ -39,6 +42,7 @@ from .drafts import (
     notes_thread_id,
     unused_client_id,
 )
+from .files import check_files, onedrive, open_regular, read_image, send_files
 from .follow import is_call_id, lock_held, lock_path, transcript_files
 from .group_chat import (
     add_members,
@@ -68,7 +72,17 @@ from .messages import (
 )
 from .presence import same_chat
 from .render import card_entries, cards_text
-from .send import NOTES_THREAD, edit_message, react, send_message, too_long, valid_reaction_key
+from .send import (
+    NOTES_THREAD,
+    before_images,
+    edit_message,
+    images_body,
+    react,
+    send_images,
+    send_message,
+    too_long,
+    valid_reaction_key,
+)
 from .watch import note_sent
 
 log = structlog.get_logger()
@@ -1148,7 +1162,9 @@ def _write[T](call: Callable[[], T], action: str) -> T:
         return call()
     except (httpx.HTTPStatusError, httpx.TransportError) as exc:
         raise ToolError(f"{action} failed: {failure(exc)}") from exc  # failure(): never a URL
-    except RuntimeError as exc:  # send._check: a 2xx with an error envelope
+    except OSError as exc:  # MSAL requests.RequestException (strerror=None) or local disk I/O error
+        raise ToolError(f"{action} failed: {exc.strerror or 'network error'}") from exc
+    except (RuntimeError, ValueError) as exc:  # send._check error envelope or local/upload validation
         raise ToolError(str(exc)) from exc
 
 
@@ -1195,28 +1211,195 @@ def _schedule(
     return {"thread_id": thread_id, "scheduled_id": draft_id, "send_at": _iso_ms(send_at_ms)}
 
 
+def _holds_mention(text: str) -> bool:
+    """compose.holds_mention; False on malformed text so _compose reports why before auth."""
+    try:
+        return holds_mention(text)
+    except ValueError:
+        return False
+
+
+def _inode(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _validate_media_path(raw: str, config_dir: Path, dotenv: Path) -> tuple[str, Path]:
+    if not raw:
+        raise ToolError("media path must be non-empty")
+    if "\x00" in raw:
+        raise ToolError("media path must not contain NUL bytes")
+    path = Path(raw)
+    if not path.is_absolute():
+        raise ToolError(f"media path must be absolute: {raw!r}")
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ToolError(f"{path.name or raw}: {exc}") from exc
+    if resolved.is_relative_to(config_dir) or resolved == dotenv:
+        raise ToolError(f"path is not allowed: {path.name or raw}")
+    return path.name, resolved
+
+
+def _check_with_images_length(content: str, widest: str) -> None:
+    if widest and too_long(before_images(content) + widest, is_html=True):
+        raise ToolError("message too long for Teams once the images are added")
+
+
 def _send_message(server: Server, args: dict[str, Any]) -> dict[str, Any]:
-    text = _outgoing_text(args)
+    raw_images: list[str] = list(args.get("images") or [])
+    raw_attachments: list[str] = list(args.get("attachments") or [])
+    has_media = bool(raw_images or raw_attachments)
+    if args.get("send_at") and has_media:
+        raise ToolError("scheduled messages do not support images or attachments")
+    if not has_media:
+        text = _outgoing_text(args)
+    else:
+        raw_text = args.get("text")
+        text = raw_text if isinstance(raw_text, str) and raw_text.strip() else ""
     send_at_ms = _send_at_ms(args["send_at"]) if args.get("send_at") else None
     thread_id = args["thread_id"]
-    info = _known_thread(server, thread_id)
-    if send_at_ms is not None:
-        return _schedule(server, thread_id, text, send_at_ms, info)
-    content, props = _compose(server, thread_id, text, info)
-    skype_token, _ = server.session.tokens()
-    name = server.session.display_name()
-    sent = _write(
-        lambda: send_message(
-            server.settings, skype_token, thread_id, content, name, is_html=True, properties=props
-        ),
-        "send",
-    )
+
+    image_entries: list[tuple[str, Path]] = []
+    attach_entries: list[tuple[str, Path]] = []
+    deny_dirs: frozenset[tuple[int, int]] = frozenset()
+    deny_files: frozenset[tuple[int, int]] = frozenset()
+    if has_media:
+        config_dir = server.settings.config_dir.resolve()
+        dotenv = (Path.cwd() / ".env").resolve()
+        image_entries = [_validate_media_path(raw, config_dir, dotenv) for raw in raw_images]
+        attach_entries = [_validate_media_path(raw, config_dir, dotenv) for raw in raw_attachments]
+        if (cfg_id := _inode(config_dir)) is not None:
+            deny_dirs = frozenset({cfg_id})
+        if (env_id := _inode(dotenv)) is not None:
+            deny_files = frozenset({env_id})
+
+    with contextlib.ExitStack() as opened:
+        images: list[tuple[str, bytes]] = []
+        sniffed: list[_images.Image] = []
+        attached: list[tuple[str, BinaryIO, int]] = []
+        try:
+            if image_entries:
+                if len(image_entries) > _images.MAX_IMAGES:
+                    raise ValueError(f"at most {_images.MAX_IMAGES} images per message")
+                images = [
+                    (
+                        name,
+                        read_image(
+                            resolved,
+                            _images.MAX_IMAGE_BYTES,
+                            nofollow=True,
+                            deny_dirs=deny_dirs,
+                            deny_files=deny_files,
+                        ),
+                    )
+                    for name, resolved in image_entries
+                ]
+                sniffed = _images.check_batch([data for _, data in images])
+            if attach_entries:
+                check_files([(name, 0) for name, _ in attach_entries])
+                for name, resolved in attach_entries:
+                    fh = opened.enter_context(
+                        open_regular(resolved, nofollow=True, deny_dirs=deny_dirs, deny_files=deny_files)
+                    )
+                    attached.append((name, fh, os.fstat(fh.fileno()).st_size))
+                check_files([(name, size) for name, _, size in attached])
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+        widest = (
+            _images.images_html(
+                server.settings.asyncgw_host, [("0" * _images.MAX_OBJECT_ID, img) for img in sniffed]
+            )
+            if sniffed
+            else ""
+        )
+        rendered: tuple[str, dict[str, Any] | None] | None = None
+        if not text:
+            rendered = ("", None)
+        elif not _holds_mention(text):
+            rendered = _compose(server, thread_id, text, None)
+        if rendered is not None:
+            _check_with_images_length(rendered[0], widest)
+
+        info = _known_thread(server, thread_id)
+        if send_at_ms is not None:
+            return _schedule(server, thread_id, text, send_at_ms, info)
+
+        if rendered is None:
+            rendered = _compose(server, thread_id, text, info)
+            _check_with_images_length(rendered[0], widest)
+        content, props = rendered
+
+        skype_token, bearer = server.session.tokens()
+        name = server.session.display_name()
+        if attached:
+            # Resolve OneDrive first so a missing SharePoint token aborts before AMS image uploads.
+            drive = _write(
+                lambda: onedrive(server.settings, bearer, server.session.source.sharepoint_token),
+                "onedrive",
+            )
+            body = (
+                _write(
+                    lambda: images_body(
+                        server.settings, skype_token, thread_id, before_images(content), images, is_html=True
+                    ),
+                    "image upload",
+                )
+                if images
+                else content
+            )
+            sent = _write(
+                lambda: send_files(
+                    server.settings,
+                    skype_token,
+                    drive,
+                    self_mri(bearer),
+                    thread_id,
+                    body,
+                    attached,
+                    name,
+                    is_html=True,
+                    properties=props,
+                ),
+                "send",
+            )
+        elif images:
+            sent = _write(
+                lambda: send_images(
+                    server.settings,
+                    skype_token,
+                    thread_id,
+                    before_images(content),
+                    images,
+                    name,
+                    is_html=True,
+                    properties=props,
+                ),
+                "send",
+            )
+        else:
+            sent = _write(
+                lambda: send_message(
+                    server.settings, skype_token, thread_id, content, name, is_html=True, properties=props
+                ),
+                "send",
+            )
+
     note_sent(server.settings, str(sent.get("clientmessageid") or ""))  # so a watch on me skips it
-    return {
+    result: dict[str, Any] = {
         "thread_id": thread_id,
         "clientmessageid": sent.get("clientmessageid", ""),
         "status": sent.get("status"),
     }
+    if images:
+        result["images"] = len(images)
+    if attached:
+        result["attachments"] = len(attached)
+    return result
 
 
 def _scheduled_record(
@@ -1606,21 +1789,50 @@ TOOLS: tuple[Tool, ...] = (
     Tool(
         "send_message",
         "Post a message to a chat as you, now or at `send_at` (Teams holds it until then). Get "
-        "the chat id from find_chats; `48:notes` is your own Notes. Markdown and :shortcode: render as in "
+        "the chat id from find_chats; `48:notes` is your own Notes. `text` is required unless "
+        "`images` or `attachments` is non-empty. Markdown and :shortcode: render as in "
         "the chat page; `@Full Name`, `@First`, `@Last` or a name's first words (`@First Middle`, up to "
         "four) mentions a member (`@everyone` the chat), "
         "`@{Who|label}` mentions the member Who names (any of those forms) shown as `label`, read raw up "
         "to its `}` (the label: one line, no `|` or `}`, no tab or other blank but the space, no control, "
         "format, private-use or unassigned character; empty: the full name), `\\@` is a literal @. "
-        "A name matching no member, or several (listed), is refused: nothing is sent.",
+        "A name matching no member, or several (listed), is refused: nothing is sent. "
+        "`images` sends inline pictures (PNG, JPEG, GIF, WebP; up to 8 images, 10 MiB each, 40 MiB total) "
+        "and `attachments` uploads files to OneDrive and shares them with chat members (up to 10 files, "
+        "100 MiB each); both take absolute local paths only (miniteams config dir and `.env` are refused) "
+        "and cannot be combined with `send_at`.",
         {
             "thread_id": {"type": "string"},
-            "text": {"type": "string"},
-            "send_at": {"type": "string", "description": "ISO 8601 datetime with an offset or Z"},
+            "text": {
+                "type": "string",
+                "description": "message text; required unless images or attachments is non-empty",
+            },
+            "images": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "absolute local paths of inline images (PNG, JPEG, GIF, WebP; up to 8, 10 MiB each, "
+                    "40 MiB total; not allowed with send_at)"
+                ),
+            },
+            "attachments": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "absolute local paths of files to upload to OneDrive and share with chat members "
+                    "(up to 10, 100 MiB each; not allowed with send_at)"
+                ),
+            },
+            "send_at": {
+                "type": "string",
+                "description": (
+                    "ISO 8601 datetime with an offset or Z (not supported with images or attachments)"
+                ),
+            },
         },
         _send_message,
         read_only=False,
-        required=("thread_id", "text"),
+        required=("thread_id",),
     ),
     Tool(
         "list_scheduled",
